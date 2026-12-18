@@ -49,6 +49,8 @@ const els = {
   banterTarget: $('banterTarget'),
   banterInput: $('banterInput'),
   banterButton: $('banterButton'),
+  banterSkipRow: $('banterSkipRow'),
+  banterSkipButton: $('banterSkipButton'),
   guessHint: $('guessHint')
 };
 
@@ -689,6 +691,8 @@ function renderGuessUI() {
     els.banterTarget.disabled = !canSend;
     els.banterInput.disabled = !canSend;
     els.banterButton.disabled = !canSend;
+    els.banterSkipRow.hidden = !(phase === 'banter' && !done);
+    if (phase === 'banter' && !done) els.banterSkipButton.disabled = false;
     els.banterInput.placeholder = done
       ? '你已结束本轮斗嘴'
       : sent >= maxMessages
@@ -698,7 +702,9 @@ function renderGuessUI() {
           : '阴阳怪气一下（公开）';
     els.guessHint.textContent = solved
       ? `你已猜中（第 ${state.you.correctRank ?? '?'} 名，预计 +${state.you.correctPoints ?? 0} 分），答案本轮结束后公开；可提前嘲讽，已发 ${sent}/${maxMessages} 条。`
-      : `斗嘴模式：所有消息公开，你已发 ${sent}/${maxMessages} 条${done ? '（已结束）' : ''}。`;
+      : done
+        ? `你已结束本轮斗嘴（已发 ${sent}/${maxMessages} 条），等待其他玩家完成或超时。`
+        : `斗嘴模式：所有消息公开，你已发 ${sent}/${maxMessages} 条。不想参与可点“不参与了，跳过”；房主可结束斗嘴。`;
     els.guessInput.placeholder = solved ? '你已猜中，等待本轮结束…' : '斗嘴模式进行中…';
     return;
   }
@@ -849,6 +855,8 @@ function resetRoomUi() {
   els.guessInput.disabled = true;
   els.guessButton.disabled = true;
   els.banterForm.hidden = true;
+  els.banterSkipRow.hidden = true;
+  els.banterSkipButton.disabled = false;
   els.banterInput.value = '';
   els.banterInput.disabled = true;
   els.banterButton.disabled = true;
@@ -971,6 +979,12 @@ function bindEvents() {
     if (!targetId || !text) return;
     if (send({type: 'send_banter', targetId, text})) els.banterInput.value = '';
   });
+  els.banterSkipButton.addEventListener('click', () => {
+    if (!state || state.room.phase !== 'banter') return;
+    els.banterSkipButton.disabled = true;
+    send({type: 'finish_banter'});
+  });
+
   els.banterInput.addEventListener('keydown', event => {
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
       event.preventDefault();

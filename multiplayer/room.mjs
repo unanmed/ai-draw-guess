@@ -136,6 +136,7 @@ export class Room {
     this.banterEndsAt = 0;
     this.banterCounts = new Map();
     this.banterDone = new Set();
+    this.banterPassive = new Map();
     this.banterTimer = null;
     this.pendingCorrect = [];
   }
@@ -317,6 +318,7 @@ export class Room {
     this.banterEndsAt = 0;
     this.banterCounts = new Map();
     this.banterDone = new Set();
+    this.banterPassive = new Map();
     this.pendingCorrect = [];
 
     for (const player of this.players.values()) {
@@ -352,6 +354,7 @@ export class Room {
     this.banterEndsAt = 0;
     this.banterCounts = new Map();
     this.banterDone = new Set();
+    this.banterPassive = new Map();
     this.pendingCorrect = [];
 
     this.clearTimers();
@@ -485,7 +488,7 @@ export class Room {
     this.banterStartedAt = now;
     this.banterEndsAt = this.banterTimeoutMs > 0 ? now + this.banterTimeoutMs : 0;
     this.addMessage('system', {text: `斗嘴模式开启：每位玩家最多 ${this.banterMaxMessages} 条公开消息`});
-    if (this.waitingBanterAgents().length === 0) {
+    if (this.waitingBanterPlayers().length === 0) {
       this.endBanter('all_done');
       return;
     }
@@ -525,19 +528,36 @@ export class Room {
     for (const player of this.players.values()) {
       counts[player.id] = this.banterCounts.get(player.id) || 0;
     }
+    const passive = {};
+    for (const [agentId, byHuman] of this.banterPassive) {
+      const entry = {};
+      let total = 0;
+      for (const [humanId, remaining] of byHuman) {
+        if (remaining > 0) {
+          entry[humanId] = remaining;
+          total += remaining;
+        }
+      }
+      if (total > 0) passive[agentId] = entry;
+    }
     return {
       startedAt: this.banterStartedAt,
       endsAt: this.banterEndsAt,
       maxMessages: this.banterMaxMessages,
       counts,
-      done: [...this.banterDone]
+      done: [...this.banterDone],
+      passive
     };
   }
 
-  waitingBanterAgents() {
+  waitingBanterPlayers() {
     return [...this.players.values()].filter(player =>
-      player.kind === 'agent' && player.connected && !this.banterDone.has(player.id)
+      player.connected && !this.banterDone.has(player.id)
     );
+  }
+
+  waitingBanterAgents() {
+    return this.waitingBanterPlayers().filter(player => player.kind === 'agent');
   }
 
   sendBanter(playerId, targetId, rawText) {
@@ -551,39 +571,66 @@ export class Room {
         throw fail('NOT_SOLVED', '只有已经猜中的玩家才可以在本轮结束前提前斗嘴。');
       }
     }
-    if (this.banterDone.has(playerId)) throw fail('BANTER_DONE', '你已经结束了本轮斗嘴。');
     const target = this.players.get(targetId);
     if (!target) throw fail('BAD_TARGET', '斗嘴对象不存在。');
     if (target.id === playerId) throw fail('BAD_TARGET', '不能对自己发斗嘴消息。');
-    const used = this.banterCounts.get(playerId) || 0;
-    if (used >= this.banterMaxMessages) {
-      throw fail('BANTER_LIMIT', `每轮斗嘴最多发 ${this.banterMaxMessages} 条消息。`);
-    }
     const text = String(rawText ?? '').replace(/\s+/g, ' ').trim();
     if (!text || Array.from(text).length > 160) {
       throw fail('BAD_BANTER', '斗嘴消息需要 1–160 个字符。');
     }
-    const next = used + 1;
-    this.banterCounts.set(playerId, next);
-    if (next >= this.banterMaxMessages) this.banterDone.add(playerId);
+
+    // 被人类点名且已经结束斗嘴的 Agent 获得一次被动回嘴机会（每条点名仅一次，不占普通 3 条额度，也不会互相触发）。
+    let passive = false;
+    if (this.phase === 'banter' && player.kind === 'agent') {
+      const pendingByHuman = this.banterPassive.get(playerId);
+      const available = pendingByHuman?.get(targetId) || 0;
+      if (available > 0) {
+        if (available === 1) pendingByHuman.delete(targetId);
+        else pendingByHuman.set(targetId, available - 1);
+        passive = true;
+      }
+    }
+
+    if (!passive) {
+      if (this.banterDone.has(playerId)) throw fail('BANTER_DONE', '你已经结束了本轮斗嘴。');
+      const used = this.banterCounts.get(playerId) || 0;
+      if (used >= this.banterMaxMessages) {
+        throw fail('BANTER_LIMIT', `每轮斗嘴最多发 ${this.banterMaxMessages} 条消息。`);
+      }
+      const next = used + 1;
+      this.banterCounts.set(playerId, next);
+      if (next >= this.banterMaxMessages) this.banterDone.add(playerId);
+    }
+
     const message = this.addMessage('banter', {
       fromId: player.id,
       fromName: player.name,
+      fromKind: player.kind,
       targetId: target.id,
       targetName: target.name,
-      text
+      targetKind: target.kind,
+      text,
+      ...(passive ? {passive: true} : {})
     });
+
+    if (this.phase === 'banter' && player.kind === 'human' && target.kind === 'agent' && this.banterDone.has(target.id)) {
+      let byHuman = this.banterPassive.get(target.id);
+      if (!byHuman) {
+        byHuman = new Map();
+        this.banterPassive.set(target.id, byHuman);
+      }
+      byHuman.set(player.id, (byHuman.get(player.id) || 0) + 1);
+    }
+
     this.touch();
     return {message, banter: this.banterSummary()};
   }
 
   finishBanter(playerId) {
-    const player = this.getPlayer(playerId);
+    this.getPlayer(playerId);
     if (this.phase !== 'banter') throw fail('BAD_PHASE', '当前不在斗嘴阶段。');
-    if (player.kind !== 'agent') throw fail('ONLY_AGENT', '只有 Agent 可以提前结束自己的斗嘴。');
     if (!this.banterDone.has(playerId)) this.banterDone.add(playerId);
-    const waiting = this.waitingBanterAgents();
-    if (waiting.length === 0) {
+    if (this.waitingBanterPlayers().length === 0) {
       const summary = this.banterSummary();
       this.endBanter('all_done');
       return summary;
@@ -594,7 +641,7 @@ export class Room {
 
   maybeFinishBanter() {
     if (this.phase !== 'banter') return;
-    if (this.waitingBanterAgents().length === 0) this.endBanter('all_done');
+    if (this.waitingBanterPlayers().length === 0) this.endBanter('all_done');
   }
 
   submitDrawing(playerId, inputShapes) {

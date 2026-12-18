@@ -28,7 +28,7 @@ html, body {
   line-height: 1.5;
 }
 
-button, input, select { font: inherit; color: inherit; }
+button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { opacity: 0.55; cursor: not-allowed; }
 
@@ -51,7 +51,7 @@ button.secondary {
 button.secondary:hover:not(:disabled) { background: #f5efe3; }
 button.small { padding: 6px 11px; font-size: 0.86rem; border-radius: 8px; }
 
-input, select {
+input, select, textarea {
   width: 100%;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -59,8 +59,8 @@ input, select {
   background: #fff;
   outline: none;
 }
-input:focus, select:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(45, 108, 223, 0.12); }
-input:disabled, select:disabled { background: #f1ece2; color: var(--muted); }
+input:focus, select:focus, textarea:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(45, 108, 223, 0.12); }
+input:disabled, select:disabled, textarea:disabled { background: #f1ece2; color: var(--muted); }
 
 h1, h2 { margin: 0; line-height: 1.25; }
 h2 { font-size: 1.02rem; letter-spacing: 0.01em; }
@@ -332,24 +332,28 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .banter-message-row textarea {
   flex: 1;
   min-width: 0;
-  width: 100%;
-  min-height: 58px;
-  resize: vertical;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 8px 10px;
-  background: #fff;
-  color: inherit;
-  font: inherit;
-  line-height: 1.4;
-  outline: none;
+  min-height: 62px;
+  height: 62px;
+  resize: none;
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 9px 11px;
+  line-height: 1.45;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
 }
-.banter-message-row textarea:focus {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 3px rgba(45, 108, 223, 0.12);
-}
-.banter-message-row textarea:disabled { background: #f1ece2; color: var(--muted); }
+.banter-message-row textarea::-webkit-scrollbar { width: 8px; }
+.banter-message-row textarea::-webkit-scrollbar-thumb { background: var(--line); border-radius: 999px; }
+.banter-message-row textarea::-webkit-resizer { display: none; }
 .banter-message-row button { padding: 8px 14px; align-self: stretch; }
+.banter-skip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 #guessHint { margin: 8px 0 0; }
 
 @media (max-width: 920px) {

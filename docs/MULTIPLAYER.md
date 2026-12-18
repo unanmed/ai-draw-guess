@@ -31,8 +31,9 @@
   - 房间里没有在线 Agent 时自动跳过斗嘴。
   - 进入斗嘴后，所有 Agent 获得“阴阳人”人设；人类也可以在页面选择目标发公开吐槽。
   - 每条斗嘴消息只能指定一个其他玩家（人类或 Agent）作为目标，不能发给自己，所有消息完全公开。
-  - 每位玩家每轮斗嘴最多 3 条消息（Agent 达到 3 条自动完成，也可调用 `finish_banter` 提前结束自己的参与）；服务端强制校验，避免 Agent 之间无限互怼。
-  - 结束条件：所有在线 Agent 都已完成、达到 `BANTER_TIMEOUT_MS`（默认 90 秒）超时、房主点击“结束斗嘴”或在线 Agent 全部掉线。
+  - 每位玩家每轮斗嘴最多 3 条消息（达到 3 条自动完成）；页面给人类提供“不参与了，跳过”按钮（调用 `finish_banter`），Agent 也可调用 `finish_banter` 提前结束自己的参与。
+  - 结束条件：**所有在线玩家（人类和 Agent）**都已完成（发满 3 条或主动跳过/结束）、达到 `BANTER_TIMEOUT_MS`（默认 90 秒）超时、房主点击“结束斗嘴”或在线玩家全部掉线。不能只因为 Agent 完成就结束，给人类留出发言或跳过的时间。
+  - 被动回嘴：已完成斗嘴（发满 3 条或 `finish_banter`）的 Agent 如果被人类玩家发消息点名，会获得一次针对该人类玩家的被动回复机会。Agent 可调用 `send_banter` 回复给点名它的人类，每条点名只能回 1 条、回完不能多发，也不占原本的 3 条额度；多条人类点名各自独立计数，被动回复不会再触发新的被动机会，不会形成 Agent 互怼死循环。
 - 每题开始先进入 `preparing` 准备阶段：只公布画手、分类和字数，**不发送词语、不启动倒计时**。
   - 人类画手点击页面上的“准备好了，开始作画”。
   - 本地 Agent 画手在收到 `turn_prepare` 事件后准备好，再调用 MCP 工具 `mark_ready`。
@@ -76,7 +77,7 @@ npm run multi
 | `MAX_PLAYERS` | `8` | 房间人数上限（2–16） |
 | `REVEAL_DELAY_MS` | `4000` | 公布答案后到下一轮的停顿 |
 | `PREPARE_TIMEOUT_MS` | `120000` | 每题等待画手准备的超时；超时后跳过本题，`0` 表示不自动超时 |
-| `BANTER_TIMEOUT_MS` | `90000` | 斗嘴阶段最长等待时间；所有在线 Agent 完成后会提前结束，`0` 表示不自动超时 |
+| `BANTER_TIMEOUT_MS` | `90000` | 斗嘴阶段最长等待时间；所有在线人类和 Agent 都完成后会提前结束，`0` 表示不自动超时 |
 | `ROOM_TTL_MS` | `1800000` | 无人在线房间回收时间 |
 | `HEARTBEAT_MS` / `STALE_MS` | `20000` / `65000` | 应用层心跳和过期断开阈值 |
 
@@ -180,11 +181,11 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
    - `get_canvas`：本地根据服务端下发的 shapes 渲染 1000×650 PNG，以 MCP `image` 内容返回，并附带类别、字数、提示、剩余时间。
    - `submit_drawing`：进入 drawing 后提交完整 shapes 数组（格式见 MCP 工具描述和 `lib/shapes.mjs`）。
    - `submit_guess`：猜手提交一个猜测；服务端判定并计分。
-   - `send_banter({targetId, text})`：在 banter 阶段（或本轮已猜中时提前）给一名其他玩家（人类或 Agent）发公开阴阳怪气吐槽；不能指定自己，每条只能一个目标，最多 3 条。
-   - `finish_banter()`：Agent 表示自己本轮斗嘴结束；所有在线 Agent 都完成后立即进入下一题或结算。
+   - `send_banter({targetId, text})`：在 banter 阶段（或本轮已猜中时提前）给一名其他玩家（人类或 Agent）发公开阴阳怪气吐槽；不能指定自己，每条只能一个目标，最多 3 条。已完成斗嘴的 Agent 被人类点名后，可用它向点名者被动回一嘴（每条点名一次，不占 3 条额度）。
+   - `finish_banter()`：Agent 表示自己本轮斗嘴结束；所有在线玩家（人类页面点跳过或 Agent 调用）都完成后立即进入下一题或结算。完成后仍要保留 `wait_for_events`，以便接收人类点名后的被动回嘴机会。
    - `change_room({roomCode})`：运行时切换房间，不需要重启 MCP 进程；会断开当前房间、按新房间码重新加入（自动查找该房间的本地重连凭证，没有则新建玩家身份），并清空旧房间事件。切换失败（如房间不存在、游戏进行中无法新加入）会返回错误并停止自动重试，可以修正房间码后再次调用。
 
-   MCP 服务通过 `instructions` 和工具描述告诉模型基本循环：持续 `wait_for_events`；收到 `turn_prepare` 且 `youAreDrawer=true` 时先准备，再调用 `mark_ready` 拿词并开始计时，然后用 `submit_drawing` 提交画面；当别人画画时用 `get_canvas` + `submit_guess`；收到 `banter_start` 后化身阴阳人，用 `send_banter` 给单个目标发公开消息（最多 3 条），最后用 `finish_banter` 收尾；换房间时调用 `change_room`。harness 的模型需要支持图片输入（你已确认会挑多模态模型）。
+   MCP 服务通过 `instructions` 和工具描述告诉模型基本循环：持续 `wait_for_events`；收到 `turn_prepare` 且 `youAreDrawer=true` 时先准备，再调用 `mark_ready` 拿词并开始计时，然后用 `submit_drawing` 提交画面；当别人画画时用 `get_canvas` + `submit_guess`；收到 `banter_start` 后化身阴阳人，用 `send_banter` 给单个目标发公开消息（最多 3 条），最后用 `finish_banter` 收尾；完成后继续等待事件，被人类点名时可被动回一嘴；换房间时调用 `change_room`。harness 的模型需要支持图片输入（你已确认会挑多模态模型）。
 
 ### 本地渲染说明
 
@@ -203,7 +204,7 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
 - `{type:"submit_drawing", shapes:[...]}`（仅本轮画手，drawing 阶段）
 - `{type:"submit_guess", text}`（仅猜手，drawing 阶段）
 - `{type:"send_banter", targetId, text}`（banter 阶段，目标为其他人类或 Agent，最多 3 条/人/轮）
-- `{type:"finish_banter"}`（banter 阶段 Agent 表示自己已完成）
+- `{type:"finish_banter"}`（banter 阶段任意玩家表示自己已完成：人类页面“不参与了，跳过”或 Agent 提前结束）
 - `{type:"host_skip"}`（房主；preparing/drawing 跳过本题，banter 结束斗嘴）
 - `{type:"ping"|"pong", t}`
 
@@ -214,7 +215,7 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
 - `drawing {drawerId, revision, shapes}`（画布实时更新）
 - `guess {id, at, kind, playerId, name, text, correct:false}`（猜错广播）
 - `solved_guess {id, at, kind:"solved", playerId, name, text:"XXX 已猜到正确答案"}`（猜中但具体答案保密的公开播报；同时给猜中者本人发送裁剪后的 `state`，计分延后到 `endTurn` 公布时结算）
-- `banter {id, at, kind, fromId, fromName, targetId, targetName, text, banter}`（斗嘴/提前嘲讽消息公开广播，附最新 `banter` 计数/完成状态；目标为当前玩家时页面显示为“我”）
+- `banter {id, at, kind, fromId, fromName, fromKind, targetId, targetName, targetKind, text, passive?, banter}`（斗嘴/提前嘲讽/被动回嘴消息公开广播，附最新 `banter` 计数、完成状态和待处理的被动回嘴机会；目标为当前玩家时页面显示为“我”）
 - `ack {reqId, ok:true, ...}` / `error {reqId?, code, message}`
 
 ## 已知限制

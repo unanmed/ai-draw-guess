@@ -360,6 +360,9 @@ test('房间：斗嘴阶段公开消息、单一目标、3 条配额与完成/�
   assert.ok(third.banter.done.includes(agent.id));
   assert.throws(() => room.sendBanter(agent.id, host.id, '第四句'), /结束|最多/);
   room.maybeFinishBanter();
+  // 人类尚未完成斗嘴，不能只因为 Agent 发满 3 条就结束
+  assert.equal(room.phase, 'banter');
+  room.finishBanter(host.id);
   assert.equal(room.phase, 'preparing');
   assert.equal(room.turnIndex, 1);
   room.destroy();
@@ -373,6 +376,8 @@ test('房间：斗嘴阶段公开消息、单一目标、3 条配额与完成/�
   await delay(25);
   assert.equal(finishRoom.phase, 'banter');
   finishRoom.finishBanter(a2.id);
+  assert.equal(finishRoom.phase, 'banter');
+  finishRoom.finishBanter(h2.id);
   assert.equal(finishRoom.phase, 'preparing');
   finishRoom.destroy();
 
@@ -399,6 +404,55 @@ test('房间：斗嘴阶段公开消息、单一目标、3 条配额与完成/�
   await delay(40);
   assert.equal(timeoutRoom.phase, 'preparing');
   timeoutRoom.destroy();
+});
+
+test('房间：人类可跳过斗嘴；AI 被人类点名后可被动回一嘴且不能多发', async () => {
+  const room = new Room('BAN05', {revealDelayMs: 10, banterTimeoutMs: 1000});
+  const host = room.join({name: '甲', kind: 'human'}).player;
+  const guest = room.join({name: '乙', kind: 'human'}).player;
+  const agent = room.join({name: 'Agent', kind: 'agent'}).player;
+  room.start(host.id);
+  room.markReady(room.drawerId);
+  room.hostSkip(host.id);
+  await delay(25);
+  assert.equal(room.phase, 'banter');
+
+  // Agent 先完成，人类仍可继续
+  room.finishBanter(agent.id);
+  assert.equal(room.phase, 'banter');
+
+  // 人类甲点名已完成的 Agent：获得一次被动回嘴机会
+  const mention = room.sendBanter(host.id, agent.id, 'Agent 你画得真有勇气');
+  assert.equal(mention.banter.passive[agent.id][host.id], 1);
+  assert.equal(mention.message.fromKind, 'human');
+  assert.equal(mention.message.targetKind, 'agent');
+
+  const reply = room.sendBanter(agent.id, host.id, '彼此彼此，你猜得更抽象');
+  assert.equal(reply.message.passive, true);
+  assert.equal(reply.message.fromId, agent.id);
+  assert.equal(reply.message.targetId, host.id);
+  assert.equal(reply.banter.counts[agent.id], 0);
+  assert.equal(reply.banter.passive[agent.id]?.[host.id] ?? 0, 0);
+
+  // 没有新的点名，不能再多发，也不能把剩余机会用到别人身上
+  assert.throws(() => room.sendBanter(agent.id, host.id, '再来一句'), /结束|最多/);
+  assert.throws(() => room.sendBanter(agent.id, guest.id, '换个人也不行'), /结束|最多/);
+
+  // 人类乙点名，以及甲再次点名，各产生一次新的单次被动机会
+  room.sendBanter(guest.id, agent.id, 'Agent 别只回他不回我');
+  room.sendBanter(host.id, agent.id, '再回我一句');
+  const replyGuest = room.sendBanter(agent.id, guest.id, '行，你也一样');
+  assert.equal(replyGuest.message.passive, true);
+  assert.equal(replyGuest.banter.passive[agent.id][host.id], 1);
+  assert.equal(replyGuest.banter.passive[agent.id][guest.id] ?? 0, 0);
+  assert.throws(() => room.sendBanter(agent.id, guest.id, '不能重复回'), /结束|最多/);
+
+  // 人类逐个跳过（不参与），全部完成后才进入下一题
+  room.finishBanter(host.id);
+  assert.equal(room.phase, 'banter');
+  room.finishBanter(guest.id);
+  assert.equal(room.phase, 'preparing');
+  room.destroy();
 });
 
 test('房间：进行中掉线保留座位，新玩家不能中途加入', () => {
@@ -585,6 +639,11 @@ test('服务器：WebSocket 建房、双人游戏、绘图广播与猜词', asyn
   guest.send({type: 'finish_banter', reqId: 51});
   const finishAck = await guest.waitFor('ack', msg => msg.reqId === 51);
   assert.equal(finishAck.ok, true);
+  // 只有 Agent 完成不能结束，仍需人类跳过或发满
+  await host.waitFor('state', state => state.room.phase === 'banter');
+  host.send({type: 'finish_banter', reqId: 52});
+  const hostFinishAck = await host.waitFor('ack', msg => msg.reqId === 52);
+  assert.equal(hostFinishAck.ok, true);
 
   // 等待房间进入第二题的准备阶段，原画手成为新画手；确认新画手准备后才开始
   const nextPrepare = await host.waitFor('state', state => state.room.phase === 'preparing' && state.room.turnIndex === 1);

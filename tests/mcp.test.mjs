@@ -189,6 +189,21 @@ test('MCP 桥接：加入房间、事件轮询、看图与作为画手/猜手行
   assert.equal(hostBanter.targetId, humanPlayer.id);
   await waitBridgeEvent(bridge, event => event.type === 'banter_message' && event.text === '测试阴阳怪气');
   await bridge.request({type: 'finish_banter'});
+  // 人类还没跳过，斗嘴不会因为 Agent 完成就结束
+  host.send({type: 'send_banter', reqId: 60, targetId: bridge.state.you.id, text: 'Agent 已经跑路了吗'});
+  const hostMentionAck = await host.waitFor('ack', msg => msg.reqId === 60);
+  assert.equal(hostMentionAck.ok, true);
+  await waitBridgeEvent(bridge, event => event.type === 'banter_message' && event.text === 'Agent 已经跑路了吗');
+  // 被人类点名后，已完成斗嘴的 Agent 可以被动回一嘴
+  const passiveAck = await bridge.request({type: 'send_banter', targetId: humanPlayer.id, text: '回你一嘴'});
+  assert.equal(passiveAck.message.passive, true);
+  const hostPassive = await host.waitFor('banter', msg => msg.text === '回你一嘴');
+  assert.equal(hostPassive.fromId, bridge.state.you.id);
+  // 同一句点名不能重复回
+  await assert.rejects(bridge.request({type: 'send_banter', targetId: humanPlayer.id, text: '再多说一句'}), /结束|最多/);
+  host.send({type: 'finish_banter', reqId: 61});
+  const hostFinishAck = await host.waitFor('ack', msg => msg.reqId === 61);
+  assert.equal(hostFinishAck.ok, true);
   await waitBridgeEvent(bridge, event => event.type === 'banter_end');
   const nextPrepareState = await host.waitFor('state', state => state.room.phase === 'preparing' && state.room.turnIndex === 1);
   assert.equal(nextPrepareState.room.turnIndex, 1);

@@ -89,10 +89,15 @@ export function buildHint(state) {
     const sent = state.banter?.counts?.[youId] ?? 0;
     const maxMessages = state.banter?.maxMessages ?? 3;
     const done = (state.banter?.done || []).includes(youId);
-    if (done) {
-      return `本轮斗嘴你已经完成（${sent}/${maxMessages}）。继续 wait_for_events 等待斗嘴结束。`;
+    const passiveByHuman = state.banter?.passive?.[youId] || {};
+    const passiveCount = Object.values(passiveByHuman).reduce((sum, count) => sum + (Number(count) || 0), 0);
+    if (done && passiveCount > 0) {
+      return `你已经完成本轮斗嘴；但有人类点名你，你有 ${passiveCount} 次被动回嘴机会。可以调用 send_banter(targetId=点名你的人类 id, text) 回一嘴；每条点名只能回 1 条，不能多发，也不占原本的 3 条额度。回复后继续 wait_for_events。`;
     }
-    return `斗嘴模式进行中：你现在是阴阳人风格的 Agent，可以选择一名其他玩家（人类或 Agent）作为 targetId，调用 send_banter 发公开吐槽；你已发 ${sent}/${maxMessages} 条，最多 ${maxMessages} 条。不想继续说时调用 finish_banter。`;
+    if (done) {
+      return `本轮斗嘴你已经完成（${sent}/${maxMessages}）。继续 wait_for_events 等待所有玩家完成或斗嘴结束。`;
+    }
+    return `斗嘴模式进行中：你现在是阴阳人风格的 Agent，可以选择一名其他玩家（人类或 Agent）作为 targetId，调用 send_banter 发公开吐槽；你已发 ${sent}/${maxMessages} 条，最多 ${maxMessages} 条。不想继续说时调用 finish_banter；你完成后如果被人类点名，仍可被动回一嘴。`;
   }
   if (phase === 'reveal') {
     return '本轮已经结束，答案已公布，等待系统进入下一轮。可以调用 wait_for_events。';
