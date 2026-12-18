@@ -194,6 +194,60 @@ test('MCP 桥接：加入房间、事件轮询、看图与作为画手/猜手行
   assert.equal(nextPrepareState.room.turnIndex, 1);
 });
 
+test('MCP 桥接：运行时切换房间，房间不存在报错，切回旧房间自动恢复', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'drawguess-switch-'));
+  const app = createMultiplayerServer({revealDelayMs: 20, logger: {error() {}, warn() {}, log() {}}});
+  const address = await app.listen(0, '127.0.0.1');
+  const url = `ws://127.0.0.1:${address.port}/ws`;
+  const hostA = connectWs(url);
+  const hostB = connectWs(url);
+  const bridge = new GameBridge({
+    url,
+    roomCode: 'PLACEHOLDER',
+    name: '切换测试',
+    tokenPath: join(dir, 'token.json'),
+    log: {error() {}}
+  });
+
+  t.after(async () => {
+    await bridge.close().catch(() => {});
+    await hostA.close().catch(() => {});
+    await hostB.close().catch(() => {});
+    await app.close().catch(() => {});
+    await rm(dir, {recursive: true, force: true});
+  });
+
+  await Promise.all([hostA.opened, hostB.opened]);
+  hostA.send({type: 'join', reqId: 1, name: '房主A', kind: 'human'});
+  hostB.send({type: 'join', reqId: 1, name: '房主B', kind: 'human'});
+  const [welcomeA, welcomeB] = await Promise.all([hostA.waitFor('welcome'), hostB.waitFor('welcome')]);
+  const codeA = welcomeA.state.room.code;
+  const codeB = welcomeB.state.room.code;
+  assert.notEqual(codeA, codeB);
+
+  bridge.roomCode = codeA;
+  await bridge.start();
+  await bridge.waitJoined(3000);
+  assert.equal(bridge.state.room.code, codeA);
+  await hostA.waitFor('state', state => state.players.length === 2);
+
+  const switched = await bridge.switchRoom(` ${codeB.toLowerCase()} `);
+  assert.equal(switched.room.code, codeB);
+  assert.equal(bridge.state.room.code, codeB);
+  assert.equal(bridge.state.you.name, '切换测试');
+  await hostB.waitFor('state', state => state.players.length === 2);
+  // 旧房间连接关闭后 Agent 从大厅成员中移除
+  await hostA.waitFor('state', state => state.players.length === 1);
+
+  await assert.rejects(bridge.switchRoom('ZZZZZZ'), /房间不存在/);
+  assert.equal(bridge.state, null);
+
+  // 切回旧房间：旧 token 已随大厅离开失效，桥接自动降级为重新加入
+  const back = await bridge.switchRoom(codeA);
+  assert.equal(back.room.code, codeA);
+  await hostA.waitFor('state', state => state.players.length === 2);
+});
+
 test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'drawguess-stdio-'));
   const app = createMultiplayerServer({revealDelayMs: 20, logger: {error() {}, warn() {}, log() {}}});
@@ -234,7 +288,7 @@ test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events
   await client.connect(transport);
   const tools = await client.listTools();
   const names = tools.tools.map(tool => tool.name).sort();
-  assert.deepEqual(names, ['finish_banter', 'get_canvas', 'get_state', 'mark_ready', 'send_banter', 'submit_drawing', 'submit_guess', 'wait_for_events']);
+  assert.deepEqual(names, ['change_room', 'finish_banter', 'get_canvas', 'get_state', 'mark_ready', 'send_banter', 'submit_drawing', 'submit_guess', 'wait_for_events']);
 
   const stateResult = await client.callTool({name: 'get_state', arguments: {}});
   assert.equal(stateResult.isError ?? false, false);
@@ -277,4 +331,19 @@ test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events
   });
   assert.equal(validShapeButWrongPhase.isError, true);
   assert.match(validShapeButWrongPhase.content[0].text, /作画阶段|画手/);
+
+  // 运行时切换房间：创建第二个房间后调用 change_room，不重启 MCP 进程
+  const host2 = connectWs(wsUrl);
+  await host2.opened;
+  host2.send({type: 'join', reqId: 1, name: '房主2', kind: 'human'});
+  const welcome2 = await host2.waitFor('welcome');
+  const code2 = welcome2.state.room.code;
+  const changeResult = await client.callTool({name: 'change_room', arguments: {roomCode: ` ${code2.toLowerCase()} `}});
+  assert.equal(changeResult.isError ?? false, false);
+  const changePayload = JSON.parse(changeResult.content[0].text);
+  assert.equal(changePayload.ok, true);
+  assert.equal(changePayload.roomCode, code2);
+  assert.equal(changePayload.state.room.code, code2);
+  await host2.waitFor('state', state => state.players.length === 2);
+  await host2.close();
 });

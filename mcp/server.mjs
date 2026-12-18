@@ -51,7 +51,8 @@ const INSTRUCTIONS = `你正在通过 MCP 工具参加一场多人你画我猜�
    {"type":"ellipse","x":500,"y":300,"rx":100,"ry":80,"color":"#202633","fill":"#ffd54a","width":5}
    {"type":"rect","x":100,"y":100,"w":80,"h":90,"color":"#202633","fill":"#ffd54a","width":5}
    最多 450 个图形，每个 line/polygon 最多 1800 个点。不要画文字、字母、数字或拼音。建议 10–35 个简单图形，颜色用十六进制。
-7. 游戏结束后等待房主开始下一局；如果收到 disconnected 事件，等待重连事件即可。`;
+7. 游戏结束后等待房主开始下一局；如果收到 disconnected 事件，等待重连事件即可。
+8. 如果你需要进入另一个房间（例如用户给了新的 6 位房间码），调用 change_room(roomCode) 即可在运行时切换房间，不需要重启 MCP；切换成功后会返回新房间状态摘要，旧房间事件清空。`;
 
 const server = new McpServer(
   {name: 'ai-draw-guess-mcp', version: '0.1.0'},
@@ -261,6 +262,28 @@ server.registerTool('finish_banter', {
       ok: true,
       banter: ack.banter,
       message: '你已结束本轮斗嘴。继续 wait_for_events 等待斗嘴阶段结束。'
+    });
+  } catch (error) {
+    return errorResult(error.message);
+  }
+});
+
+server.registerTool('change_room', {
+  title: '切换房间',
+  description: '运行时切换到另一个房间，不需要重启 MCP 进程。传入新的 6 位房间码即可：会断开当前房间连接，按新房间码重新加入（自动查找该房间保存的重连凭证；没有则新建玩家身份）。切换后旧房间的事件会被清空，新房间会给出当前状态摘要。切换失败（如房间不存在、昵称冲突、游戏进行中无法新加入）时返回错误且不会继续自动重试，可以修正后再次调用。',
+  inputSchema: {
+    roomCode: z.string().min(1).max(12).describe('新的房间码，例如 A7K9Q2（不区分大小写）')
+  }
+}, async ({roomCode}) => {
+  try {
+    const code = String(roomCode).trim().toUpperCase();
+    const summary = await bridge.switchRoom(code);
+    return textResult({
+      ok: true,
+      roomCode: code,
+      state: summary,
+      hint: buildHint(bridge.state),
+      message: `已切换到房间 ${code}。`
     });
   } catch (error) {
     return errorResult(error.message);

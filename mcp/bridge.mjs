@@ -766,6 +766,74 @@ export class GameBridge {
     }
   }
 
+  async switchRoom(roomCode) {
+    const code = String(roomCode ?? '').trim().toUpperCase();
+    if (!code) throw new Error('房间码不能为空。');
+
+    clearTimeout(this.reconnectTimer);
+    clearTimeout(this.joinRetryTimer);
+    this.reconnectTimer = null;
+    this.joinRetryTimer = null;
+    this.clearCanvasTimer();
+
+    const oldWs = this.ws;
+    this.ws = null;
+    if (oldWs) {
+      try {
+        oldWs.close(1000, 'switch room');
+      } catch {
+        // ignore
+      }
+    }
+
+    this.joined = false;
+    this.stopped = false;
+    this.lastError = null;
+    this.state = null;
+    this.prevState = null;
+    this.events = [];
+    this.activeTurnKey = null;
+    this.drawingNotifiedKey = null;
+    this.revealNotifiedKey = null;
+    this.banterNotifiedKey = null;
+    this.finishedNotified = false;
+    this.hintKey = null;
+    this.joinReqId = null;
+    this.token = null;
+    this.manualToken = false;
+    this.tokenLoaded = false;
+    this.roomCode = code;
+
+    this.rejectPending(new Error('正在切换房间。'));
+    this.rejectReadyWaiters(new Error('正在切换房间。'));
+    this.notifyWaiters();
+
+    await this.loadToken();
+    this.connect();
+    try {
+      await this.waitJoined(8000);
+    } catch (error) {
+      this.stopped = true;
+      clearTimeout(this.reconnectTimer);
+      clearTimeout(this.joinRetryTimer);
+      this.reconnectTimer = null;
+      this.joinRetryTimer = null;
+      const failedWs = this.ws;
+      this.ws = null;
+      this.joined = false;
+      if (failedWs) {
+        try {
+          failedWs.removeAllListeners();
+          failedWs.close();
+        } catch {
+          // ignore
+        }
+      }
+      throw error;
+    }
+    return summarizeState(this.state);
+  }
+
   async close() {
     this.stopped = true;
     clearTimeout(this.reconnectTimer);

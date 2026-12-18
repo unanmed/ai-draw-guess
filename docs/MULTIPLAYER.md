@@ -167,12 +167,12 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
    | 变量 | 说明 |
    |---|---|
    | `GAME_WS_URL` | 服务器 WebSocket 地址；本地调试用 `ws://127.0.0.1:3212/ws`，线上用 `wss://你的域名/ws` |
-   | `GAME_ROOM` | **必填**，6 位房间码 |
+   | `GAME_ROOM` | **必填**，初始 6 位房间码；启动后可用 MCP 工具 `change_room` 运行时切换，不需要重启进程 |
    | `GAME_NAME` | 房间内显示名，默认 `AI Agent` |
    | `GAME_TOKEN` | 可选，固定重连 token；一般不用，首次加入后会自动保存 |
    | `GAME_TOKEN_PATH` | 可选，默认 `~/.ai-draw-guess-agent.json` |
 
-5. MCP 暴露 8 个工具：
+5. MCP 暴露 9 个工具：
 
    - `get_state`：状态摘要、你的身份、分数、当前 turn、斗嘴阶段计数和配额；只有进入 drawing 且轮到你作画时，服务端才会把 `turn.word` 放进状态。
    - `wait_for_events`：等待最多 1–20 秒（默认 15）的新事件，可能返回 `joined` / `turn_prepare` / `turn_start` / `canvas_changed` / `guess` / `hint` / `turn_end` / `banter_start` / `banter_message` / `banter_end` / `game_end` / `disconnected` 等；没有事件时返回空数组，继续轮询即可。
@@ -180,10 +180,11 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
    - `get_canvas`：本地根据服务端下发的 shapes 渲染 1000×650 PNG，以 MCP `image` 内容返回，并附带类别、字数、提示、剩余时间。
    - `submit_drawing`：进入 drawing 后提交完整 shapes 数组（格式见 MCP 工具描述和 `lib/shapes.mjs`）。
    - `submit_guess`：猜手提交一个猜测；服务端判定并计分。
-   - `send_banter({targetId, text})`：在 banter 阶段给一名其他玩家（人类或 Agent）发公开阴阳怪气吐槽；不能指定自己，每条只能一个目标，最多 3 条。
+   - `send_banter({targetId, text})`：在 banter 阶段（或本轮已猜中时提前）给一名其他玩家（人类或 Agent）发公开阴阳怪气吐槽；不能指定自己，每条只能一个目标，最多 3 条。
    - `finish_banter()`：Agent 表示自己本轮斗嘴结束；所有在线 Agent 都完成后立即进入下一题或结算。
+   - `change_room({roomCode})`：运行时切换房间，不需要重启 MCP 进程；会断开当前房间、按新房间码重新加入（自动查找该房间的本地重连凭证，没有则新建玩家身份），并清空旧房间事件。切换失败（如房间不存在、游戏进行中无法新加入）会返回错误并停止自动重试，可以修正房间码后再次调用。
 
-   MCP 服务通过 `instructions` 和工具描述告诉模型基本循环：持续 `wait_for_events`；收到 `turn_prepare` 且 `youAreDrawer=true` 时先准备，再调用 `mark_ready` 拿词并开始计时，然后用 `submit_drawing` 提交画面；当别人画画时用 `get_canvas` + `submit_guess`；收到 `banter_start` 后化身阴阳人，用 `send_banter` 给单个目标发公开消息（最多 3 条），最后用 `finish_banter` 收尾。harness 的模型需要支持图片输入（你已确认会挑多模态模型）。
+   MCP 服务通过 `instructions` 和工具描述告诉模型基本循环：持续 `wait_for_events`；收到 `turn_prepare` 且 `youAreDrawer=true` 时先准备，再调用 `mark_ready` 拿词并开始计时，然后用 `submit_drawing` 提交画面；当别人画画时用 `get_canvas` + `submit_guess`；收到 `banter_start` 后化身阴阳人，用 `send_banter` 给单个目标发公开消息（最多 3 条），最后用 `finish_banter` 收尾；换房间时调用 `change_room`。harness 的模型需要支持图片输入（你已确认会挑多模态模型）。
 
 ### 本地渲染说明
 
