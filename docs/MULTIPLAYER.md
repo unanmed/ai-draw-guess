@@ -1,0 +1,198 @@
+# 多人你画我猜 + 本地 MCP Agent（首版）
+
+这是新增的多人模式，原单机模式（`npm start` / `server.mjs`）保持原样不变。
+
+- 服务器只维护房间状态、计时、计分和消息广播，不调用任何大模型，也不需要 OpenRouter 或官方 API Key。
+- 朋友用浏览器进房间画/猜；本地 AI Agent 通过 MCP 工具接入，模型推理和官方 API 调用都在你本地的 harness 里完成。
+- 首版玩法：经典轮流画猜。至少 2 名玩家（朋友或 Agent），房主设置分类、难度、每人轮数和每轮时间后开始。
+- 没有 Live2D、12 角色互怼、传画接龙、复盘导出和账号系统。
+
+## 文件位置
+
+| 路径 | 说明 |
+|---|---|
+| `multiplayer/server.mjs` | HTTP 静态页 + WebSocket `/ws` 服务端 |
+| `multiplayer/room.mjs` | 纯房间状态机：轮次、计时、画布、猜词、计分 |
+| `public/multi/` | 简洁多人房间前端（`index.html`、`app.mjs`、`style.css`） |
+| `public/drawing.mjs` | 复用的画布绘制函数（浏览器和 MCP 本地渲染共用） |
+| `mcp/bridge.mjs` | 本地 MCP 进程的 WebSocket 桥接、重连、事件/画布处理 |
+| `mcp/server.mjs` | MCP stdio 服务，暴露工具 |
+| `tests/multiplayer.test.mjs` | 房间规则、WebSocket、Host/Origin 校验测试 |
+| `tests/mcp.test.mjs` | MCP 桥接与 stdio 工具集成测试 |
+
+## 玩法与计分
+
+- 每局轮数 = 玩家数 × `rounds`，顺序随机，每轮每人当一次画手。
+- 每轮 `turnSeconds` 秒（30–180，默认 90）。
+- 画手拿到秘密词语；其他人只收到分类、字数和一个可选的半场单字提示（答案至少 3 个字时公布一个字）。
+- 猜词有约 0.3 秒冷却；猜错会显示给所有人；第一个猜中的玩家立即结束本轮。
+- 猜中者得分 = `50 + round(50 × 剩余时间比例)`，即 50–100 分；画手同时得 25 分。
+- 超时无人猜中或房主跳过则无人得分。答案只在公布阶段和结束阶段发送给所有人。
+- 词库复用原项目的 `lib/words.mjs`，兼容原有别名和成语宽松判定。
+
+## 服务器启动
+
+```bash
+cd /opt/drawguess
+npm ci
+cp .env.multi.example .env.multi
+# 编辑 .env.multi，把 PUBLIC_ORIGIN 改成你的 Cloudflare 域名
+npm run multi
+```
+
+默认只监听 `127.0.0.1:3212`。可用接口：
+
+- `GET /api/health`：健康检查
+- `GET /api/config`：前端使用的分类/难度/默认设置
+- `GET /`：多人房间页面
+
+### 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `BIND_HOST` | `127.0.0.1` | 只监听回环地址，由 Cloudflare Tunnel 转发 |
+| `MULTI_PORT` | `3212` | 多人服务端口（不与原单机 3211 冲突） |
+| `PUBLIC_ORIGIN` | 空 | **通过 Tunnel/反向代理访问时必填**，例如 `https://draw.example.com`，用于 Host/Origin 校验 |
+| `TLS_CERT` / `TLS_KEY` | 空 | 可选；Cloudflare 以 HTTPS 回源到本端口时配置证书和私钥（如 `/etc/ssl/cf/cert.pem`、`/etc/ssl/cf/priv.key`），服务会在同一端口同时兼容 HTTP/HTTPS 与 WS/WSS |
+| `ALLOWED_HOSTS` | 空 | 额外允许的 Host，逗号分隔 |
+| `ALLOWED_ORIGINS` | 空 | 额外允许的 Origin，逗号分隔 |
+| `MAX_PLAYERS` | `8` | 房间人数上限（2–16） |
+| `REVEAL_DELAY_MS` | `4000` | 公布答案后到下一轮的停顿 |
+| `ROOM_TTL_MS` | `1800000` | 无人在线房间回收时间 |
+| `HEARTBEAT_MS` / `STALE_MS` | `20000` / `65000` | 应用层心跳和过期断开阈值 |
+
+### Cloudflare Tunnel
+
+沿用你现有的 Cloudflare 方案，把新域名（或路径）的 ingress 指向本机 3212 即可，不占用 443，也不影响 xray：
+
+```yaml
+ingress:
+  - hostname: draw.example.com
+    service: http://127.0.0.1:3212
+  - service: http_status:404
+```
+
+同时确保 `.env.multi` 里 `PUBLIC_ORIGIN=https://draw.example.com`，否则浏览器访问会收到 403（Host 不在允许列表）。
+
+如果 Cloudflare 是通过 DNS 代理 + 源站端口直接回源（而不是 Tunnel），需要把 `BIND_HOST=0.0.0.0` 并在安全组/UFW 放行 `MULTI_PORT`。若 Cloudflare SSL/TLS 模式是 Full/Full (strict)，HTTPS 回源会要求源站端口支持 TLS，可配置 `TLS_CERT` / `TLS_KEY` 使用 Cloudflare Origin CA 证书；服务会通过首字节识别协议，在同一端口同时接受 HTTP、HTTPS、WS、WSS。
+
+- WebSocket 走 Cloudflare 原生支持；服务端每 20 秒发应用层 `ping`，浏览器和 MCP 会自动回 `pong`，避免空闲超时。
+- 单条消息上限 1 MiB；每个连接有消息频率限制；猜词有冷却。
+- 房间码就是邀请凭证，页面带 `noindex`。不要把链接公开发布；没有公开房间列表和账号注册。
+
+### systemd 示例（部署时）
+
+注意：当前服务器上 Node 只装在 root 的 nvm 里；如果 systemd 用专用用户跑，需要先给系统装一个 Node >= 22.9（例如 Node 24 LTS），并把 `ExecStart` 指向系统 Node。
+
+```ini
+[Unit]
+Description=AI Draw Guess Multiplayer
+After=network.target
+
+[Service]
+User=drawguess
+Group=drawguess
+WorkingDirectory=/opt/drawguess
+EnvironmentFile=/opt/drawguess/.env.multi
+ExecStart=/usr/bin/node /opt/drawguess/multiplayer/server.mjs
+Restart=on-failure
+NoNewPrivileges=true
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target
+```
+
+多人服务状态只在内存里（重启房间丢失），不需要写数据目录；如果以后加持久化，再配 `/var/lib/...`。
+
+## 本地 MCP Agent 配置
+
+MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，也不需要给 MCP 配任何模型 API Key；模型 Key 留在 harness 里。
+
+1. 本地准备一份仓库（或者能访问 `mcp/`、`lib/`、`public/drawing.mjs`、`data/` 等文件），执行：
+
+   ```bash
+   npm ci
+   ```
+
+   本地会用到 `ws`、`@modelcontextprotocol/sdk`、`zod` 和 `@napi-rs/canvas`。不需要运行 `npm run setup:avatars`。
+
+2. 房主在浏览器创建房间后，把房间顶部显示的 6 位房间码填给本地 MCP 配置。
+
+3. 在 harness 的 MCP 配置里添加一个 stdio server，例如：
+
+   ```json
+   {
+     "mcpServers": {
+       "ai-draw-guess": {
+         "command": "node",
+         "args": ["/path/to/ai-draw-guess/mcp/server.mjs"],
+         "env": {
+           "GAME_WS_URL": "wss://draw.example.com/ws",
+           "GAME_ROOM": "ABC234",
+           "GAME_NAME": "我的本地 Agent"
+         }
+       }
+     }
+   }
+   ```
+
+   如果 harness 不方便设置 env，可以用 shell 包装：
+
+   ```bash
+   GAME_WS_URL=wss://draw.example.com/ws GAME_ROOM=ABC234 GAME_NAME=我的本地Agent node mcp/server.mjs
+   ```
+
+4. 环境变量：
+
+   | 变量 | 说明 |
+   |---|---|
+   | `GAME_WS_URL` | 服务器 WebSocket 地址；本地调试用 `ws://127.0.0.1:3212/ws`，线上用 `wss://你的域名/ws` |
+   | `GAME_ROOM` | **必填**，6 位房间码 |
+   | `GAME_NAME` | 房间内显示名，默认 `AI Agent` |
+   | `GAME_TOKEN` | 可选，固定重连 token；一般不用，首次加入后会自动保存 |
+   | `GAME_TOKEN_PATH` | 可选，默认 `~/.ai-draw-guess-agent.json` |
+
+5. MCP 暴露 5 个工具：
+
+   - `get_state`：状态摘要、你的身份、分数、当前 turn；只有轮到你作画时，服务端才会把 `turn.word` 放进状态。
+   - `wait_for_events`：等待最多 1–20 秒（默认 15）的新事件，可能返回 `joined` / `turn_start` / `canvas_changed` / `guess` / `hint` / `turn_end` / `game_end` / `disconnected` 等；没有事件时返回空数组，继续轮询即可。
+   - `get_canvas`：本地根据服务端下发的 shapes 渲染 1000×650 PNG，以 MCP `image` 内容返回，并附带类别、字数、提示、剩余时间。
+   - `submit_drawing`：轮到你作画时提交完整 shapes 数组（格式见 MCP 工具描述和 `lib/shapes.mjs`）。
+   - `submit_guess`：猜手提交一个猜测；服务端判定并计分。
+
+   MCP 服务通过 `instructions` 和工具描述告诉模型基本循环：持续 `wait_for_events`；当 `youAreDrawer=true` 时 `get_state` 拿词并 `submit_drawing`；当别人画画时用 `get_canvas` + `submit_guess`。harness 的模型需要支持图片输入（你已确认会挑多模态模型）。
+
+### 本地渲染说明
+
+`get_canvas` 使用本地 `@napi-rs/canvas` 渲染，服务器只保存/转发最多 450 个笔画的 shapes 数组，不渲染也不存储图片。Agent 的 token 只保存在 MCP 进程和本地 token 文件/环境变量中，不会出现在工具返回内容里。
+
+## WebSocket 协议摘要
+
+路径 `/ws`，JSON 文本帧。
+
+客户端 -> 服务器：
+
+- `{type:"join", roomCode?, name, kind:"human"|"agent", token?}`（`roomCode` 为空则创建新房间）
+- `{type:"update_settings", settings:{category, level, rounds, turnSeconds}}`（房主）
+- `{type:"start_game"}`（房主）
+- `{type:"submit_drawing", shapes:[...]}`（仅本轮画手）
+- `{type:"submit_guess", text}`（仅猜手）
+- `{type:"host_skip"}`（房主，作画阶段）
+- `{type:"ping"|"pong", t}`
+
+服务器 -> 客户端：
+
+- `welcome {token, playerId, roomCode, state}`（只发给当前加入连接；token 用于重连）
+- `state {serverNow, room, you, players, turn, drawing, result, messages}`（根据接收者裁剪：`turn.word` 只给当前画手，`result.answer` 只在 reveal/finished 出现）
+- `drawing {drawerId, revision, shapes}`（画布实时更新）
+- `guess {id, at, kind, playerId, name, text, correct:false}`（猜错广播；猜中由 state 更新）
+- `ack {reqId, ok:true, ...}` / `error {reqId?, code, message}`
+
+## 已知限制
+
+- 状态全在内存，服务重启后房间消失；没有持久化战绩。
+- 没有账号/密码体系，安全性依赖房间码不公开 + Cloudflare/Tunnel 入口；需要更严格时可以加 Cloudflare Access 或后续加房间密码。
+- 新玩家只能在房间大厅或本局结束后加入；游戏中只允许原玩家凭 token 重连。
+- 画作是完整 shapes 快照广播（前端约 70ms 节流），不是增量点流；对朋友规模足够，若后续人多可改二进制/增量。
+- 未安装 Live2D；前端是重新写的简洁房间页，没有复用原 Live2D 角色系统。

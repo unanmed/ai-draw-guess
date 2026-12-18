@@ -1,0 +1,236 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import WebSocket from 'ws';
+import {Client} from '@modelcontextprotocol/sdk/client/index.js';
+import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
+import {createMultiplayerServer} from '../multiplayer/server.mjs';
+import {GameBridge, summarizeState} from '../mcp/bridge.mjs';
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function connectWs(url) {
+  const ws = new WebSocket(url);
+  const messages = [];
+  const waiters = [];
+  const client = {
+    ws,
+    send(msg) {
+      ws.send(JSON.stringify(msg));
+    },
+    waitFor(type, predicate = () => true, timeoutMs = 3000) {
+      const index = messages.findIndex(msg => msg.type === type && predicate(msg));
+      if (index >= 0) return Promise.resolve(messages.splice(index, 1)[0]);
+      return new Promise((resolve, reject) => {
+        const waiter = {type, predicate, resolve};
+        waiters.push(waiter);
+        waiter.timer = setTimeout(() => {
+          const idx = waiters.indexOf(waiter);
+          if (idx >= 0) waiters.splice(idx, 1);
+          reject(new Error(`等待 ${type} 超时；已收到：${messages.map(m => m.type).join(',')}`));
+        }, timeoutMs);
+      });
+    },
+    close() {
+      return new Promise(resolve => {
+        if (ws.readyState === WebSocket.CLOSED) return resolve();
+        ws.once('close', resolve);
+        ws.close();
+      });
+    }
+  };
+  ws.on('message', data => {
+    const msg = JSON.parse(data.toString());
+    const index = waiters.findIndex(waiter => waiter.type === msg.type && waiter.predicate(msg));
+    if (index >= 0) {
+      const [waiter] = waiters.splice(index, 1);
+      clearTimeout(waiter.timer);
+      waiter.resolve(msg);
+      return;
+    }
+    messages.push(msg);
+  });
+  client.opened = new Promise((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.once('error', reject);
+  });
+  return client;
+}
+
+async function waitBridgeEvent(bridge, predicate, timeoutMs = 2000) {
+  const collected = [];
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await bridge.waitForEvents(Math.min(300, Math.max(1, deadline - Date.now())), 500);
+    collected.push(...result.events);
+    if (collected.some(predicate)) return collected;
+  }
+  throw new Error(`等待 MCP 事件超时；已收到：${collected.map(e => e.type).join(',')}`);
+}
+
+function pngBuffer(base64) {
+  return Buffer.from(base64, 'base64');
+}
+
+test('MCP 桥接：加入房间、事件轮询、看图与作为画手/猜手行动', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'drawguess-mcp-'));
+  const app = createMultiplayerServer({revealDelayMs: 20, logger: {error() {}, warn() {}, log() {}}});
+  const address = await app.listen(0, '127.0.0.1');
+  const url = `ws://127.0.0.1:${address.port}/ws`;
+  const host = connectWs(url);
+  const bridge = new GameBridge({
+    url,
+    roomCode: 'PLACEHOLDER',
+    name: '测试 Agent',
+    tokenPath: join(dir, 'token.json'),
+    canvasNotifyDelayMs: 30,
+    log: {error() {}}
+  });
+
+  t.after(async () => {
+    await bridge.close().catch(() => {});
+    await host.close().catch(() => {});
+    await app.close().catch(() => {});
+    await rm(dir, {recursive: true, force: true});
+  });
+
+  await host.opened;
+  host.send({type: 'join', reqId: 1, name: '房主', kind: 'human'});
+  const welcome = await host.waitFor('welcome');
+  const code = welcome.state.room.code;
+  bridge.roomCode = code;
+
+  await bridge.start();
+  await bridge.waitJoined(3000);
+  assert.equal(bridge.state.you.kind, 'agent');
+  assert.equal(bridge.state.room.code, code);
+  const initialEvents = await bridge.waitForEvents(100);
+  assert.ok(initialEvents.events.some(event => event.type === 'joined'));
+
+  host.send({type: 'start_game', reqId: 2});
+  const hostDrawingState = await host.waitFor('state', state => state.room.phase === 'drawing');
+  const startEvents = await waitBridgeEvent(bridge, event => event.type === 'turn_start');
+  const turnStart = startEvents.find(event => event.type === 'turn_start');
+  assert.equal(typeof turnStart.youAreDrawer, 'boolean');
+
+  const shapes = [{type: 'ellipse', x: 500, y: 300, rx: 120, ry: 90, color: '#202633', fill: '#ffd54a', width: 6}];
+
+  if (turnStart.youAreDrawer) {
+    const summary = summarizeState(bridge.state);
+    assert.equal(typeof summary.turn.word, 'string');
+    const canvas = bridge.getCanvas();
+    assert.equal(canvas.mimeType, 'image/png');
+    assert.equal(pngBuffer(canvas.base64).toString('hex', 0, 8), '89504e470d0a1a0a');
+
+    const drawingAck = await bridge.request({type: 'submit_drawing', shapes});
+    assert.equal(drawingAck.ok, true);
+    assert.equal(drawingAck.changed, true);
+    const hostDraw = await host.waitFor('drawing');
+    assert.equal(hostDraw.shapes.length, 1);
+
+    host.send({type: 'submit_guess', reqId: 3, text: bridge.state.turn.word});
+    const guessAck = await host.waitFor('ack', msg => msg.reqId === 3);
+    assert.equal(guessAck.correct, true);
+  } else {
+    const hostIsDrawer = hostDrawingState.turn.drawerId === hostDrawingState.you.id;
+    assert.equal(hostIsDrawer, true);
+    assert.equal(typeof hostDrawingState.turn.word, 'string');
+    host.send({type: 'submit_drawing', reqId: 3, shapes});
+    await host.waitFor('ack', msg => msg.reqId === 3);
+    await waitBridgeEvent(bridge, event => event.type === 'canvas_changed');
+    const canvas = bridge.getCanvas();
+    assert.equal(canvas.meta.shapeCount, 1);
+    assert.equal(canvas.meta.category, hostDrawingState.turn.category);
+    assert.equal(pngBuffer(canvas.base64).toString('hex', 0, 8), '89504e470d0a1a0a');
+
+    const guessAck = await bridge.request({type: 'submit_guess', text: hostDrawingState.turn.word});
+    assert.equal(guessAck.correct, true);
+  }
+
+  const endEvents = await waitBridgeEvent(bridge, event => event.type === 'turn_end');
+  const turnEnd = endEvents.find(event => event.type === 'turn_end');
+  assert.equal(turnEnd.reason, 'guessed');
+  assert.equal(turnEnd.answer, bridge.state.result.answer);
+  await host.waitFor('state', state => state.room.phase === 'reveal');
+});
+
+test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'drawguess-stdio-'));
+  const app = createMultiplayerServer({revealDelayMs: 20, logger: {error() {}, warn() {}, log() {}}});
+  const address = await app.listen(0, '127.0.0.1');
+  const wsUrl = `ws://127.0.0.1:${address.port}/ws`;
+  const host = connectWs(wsUrl);
+  let client;
+  let transport;
+
+  t.after(async () => {
+    if (client) await client.close().catch(() => {});
+    if (transport) await transport.close().catch(() => {});
+    await host.close().catch(() => {});
+    await app.close().catch(() => {});
+    await rm(dir, {recursive: true, force: true});
+  });
+
+  await host.opened;
+  host.send({type: 'join', reqId: 1, name: '房主', kind: 'human'});
+  const welcome = await host.waitFor('welcome');
+  const code = welcome.state.room.code;
+
+  const env = Object.fromEntries(Object.entries(process.env).filter(([, value]) => typeof value === 'string'));
+  Object.assign(env, {
+    GAME_WS_URL: wsUrl,
+    GAME_ROOM: code,
+    GAME_NAME: 'MCP测试',
+    GAME_TOKEN_PATH: join(dir, 'token.json')
+  });
+  transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['mcp/server.mjs'],
+    env,
+    stderr: 'ignore',
+    cwd: process.cwd()
+  });
+  client = new Client({name: 'drawguess-test', version: '0.1.0'});
+  await client.connect(transport);
+  const tools = await client.listTools();
+  const names = tools.tools.map(tool => tool.name).sort();
+  assert.deepEqual(names, ['get_canvas', 'get_state', 'submit_drawing', 'submit_guess', 'wait_for_events']);
+
+  const stateResult = await client.callTool({name: 'get_state', arguments: {}});
+  assert.equal(stateResult.isError ?? false, false);
+  const statePayload = JSON.parse(stateResult.content[0].text);
+  assert.equal(statePayload.state.room.code, code);
+  assert.equal(statePayload.state.you.kind, 'agent');
+  assert.equal(statePayload.state.room.phase, 'lobby');
+  assert.ok(typeof statePayload.hint === 'string');
+
+  const canvasResult = await client.callTool({name: 'get_canvas', arguments: {}});
+  assert.equal(canvasResult.isError ?? false, false);
+  const image = canvasResult.content.find(item => item.type === 'image');
+  assert.ok(image);
+  assert.equal(image.mimeType, 'image/png');
+  assert.equal(Buffer.from(image.data, 'base64').toString('hex', 0, 8), '89504e470d0a1a0a');
+
+  const waitResult = await client.callTool({name: 'wait_for_events', arguments: {timeoutSeconds: 1}});
+  assert.equal(waitResult.isError ?? false, false);
+  const waitPayload = JSON.parse(waitResult.content[0].text);
+  assert.ok(Array.isArray(waitPayload.events));
+  assert.ok(waitPayload.state);
+
+  // 猜词格式或阶段错误的工具调用应返回 isError 而不是崩溃
+  const badDrawing = await client.callTool({name: 'submit_drawing', arguments: {shapes: [{type: 'line', points: [[1, 1]]}]}});
+  assert.equal(badDrawing.isError, true);
+  assert.match(badDrawing.content[0].text, /错误|笔画|画手/);
+
+  // 合法形状应通过输入 schema 校验，再被服务器以“当前不在作画阶段”拒绝
+  const validShapeButWrongPhase = await client.callTool({
+    name: 'submit_drawing',
+    arguments: {shapes: [{type: 'line', points: [[10, 10], [20, 20]], color: '#202633', width: 5}]}
+  });
+  assert.equal(validShapeButWrongPhase.isError, true);
+  assert.match(validShapeButWrongPhase.content[0].text, /作画阶段|画手/);
+});

@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env server.mjs",
+    "multi": "node --env-file-if-exists=.env.multi multiplayer/server.mjs",
+    "mcp": "node mcp/server.mjs",
     "build": "node scripts/build.mjs",
     "test": "node scripts/test.mjs",
     "test:assets": "node scripts/test-assets.mjs",
@@ -14,8 +16,11 @@
     "node": ">=22.9"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@napi-rs/canvas": "0.1.100",
-    "fflate": "0.8.3"
+    "fflate": "0.8.3",
+    "ws": "^8.23.3",
+    "zod": "^4.6.7"
   },
   "description": "Multi-model AI drawing and guessing arena with Live2D avatars",
   "license": "MIT",

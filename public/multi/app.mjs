@@ -1,0 +1,893 @@
+import {W, H, paint} from '/drawing.mjs';
+
+const $ = id => document.getElementById(id);
+const els = {
+  joinView: $('joinView'),
+  roomView: $('roomView'),
+  joinForm: $('joinForm'),
+  nameInput: $('nameInput'),
+  roomInput: $('roomInput'),
+  joinButton: $('joinButton'),
+  createButton: $('createButton'),
+  joinError: $('joinError'),
+  roomCode: $('roomCode'),
+  copyLinkButton: $('copyLinkButton'),
+  connectionStatus: $('connectionStatus'),
+  leaveButton: $('leaveButton'),
+  toast: $('toast'),
+  banner: $('banner'),
+  hostControls: $('hostControls'),
+  skipButton: $('skipButton'),
+  canvasWrap: $('canvasWrap'),
+  board: $('board'),
+  canvasOverlay: $('canvasOverlay'),
+  drawTools: $('drawTools'),
+  colorInput: $('colorInput'),
+  widthInput: $('widthInput'),
+  widthLabel: $('widthLabel'),
+  undoButton: $('undoButton'),
+  clearButton: $('clearButton'),
+  finishedPanel: $('finishedPanel'),
+  finalRanking: $('finalRanking'),
+  lobbyPanel: $('lobbyPanel'),
+  lobbyTitle: $('lobbyTitle'),
+  lobbyHint: $('lobbyHint'),
+  settingsView: $('settingsView'),
+  categorySelect: $('categorySelect'),
+  levelSelect: $('levelSelect'),
+  roundsSelect: $('roundsSelect'),
+  turnSecondsSelect: $('turnSecondsSelect'),
+  startButton: $('startButton'),
+  playersList: $('playersList'),
+  messages: $('messages'),
+  guessForm: $('guessForm'),
+  guessInput: $('guessInput'),
+  guessButton: $('guessButton'),
+  guessHint: $('guessHint')
+};
+
+const FALLBACK_CATEGORIES = ['成语', '动物', '食物', '物品', '职业', '动作', '故事'].map(name => ({
+  name,
+  levels: [
+    {id: 'easy', name: '入门'},
+    {id: 'normal', name: '进阶'},
+    {id: 'challenge', name: '挑战'}
+  ]
+}));
+
+let appConfig = {
+  categories: FALLBACK_CATEGORIES,
+  defaults: {category: '动物', level: 'easy', rounds: 1, turnSeconds: 90}
+};
+let settingsInitialized = false;
+
+let ws = null;
+let state = null;
+let token = null;
+let playerName = '';
+let roomCode = '';
+let joined = false;
+let manualClose = false;
+let reconnecting = false;
+let reconnectTimer = null;
+let reconnectDelay = 1000;
+let clockOffset = 0;
+
+let localShapes = [];
+let currentShape = null;
+let pointer = null;
+let activeTurnKey = null;
+let lastInputTurnKey = null;
+let lastSentAt = 0;
+let sendTimer = null;
+let toastTimer = null;
+let lastJoinAttempt = null;
+
+const SESSION_PREFIX = 'ai-draw-guess-multi:';
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[ch]));
+}
+
+function send(payload) {
+  if (!ws || ws.readyState !== 1) return false;
+  try {
+    ws.send(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function showToast(message, ms = 2500) {
+  if (!message) return;
+  els.toast.textContent = message;
+  els.toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    els.toast.hidden = true;
+  }, ms);
+}
+
+function readSession(code) {
+  if (!code) return null;
+  try {
+    const raw = sessionStorage.getItem(SESSION_PREFIX + code);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed.token === 'string' && typeof parsed.name === 'string' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(code, data) {
+  if (!code) return;
+  try {
+    sessionStorage.setItem(SESSION_PREFIX + code, JSON.stringify(data));
+  } catch {
+    // Storage can be unavailable in private mode; reconnect simply won't be automatic.
+  }
+}
+
+function clearSession(code, name) {
+  if (!code) return;
+  try {
+    const saved = readSession(code);
+    if (!name || !saved || saved.name === name) {
+      sessionStorage.removeItem(SESSION_PREFIX + code);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function setJoinBusy(busy) {
+  els.joinButton.disabled = busy;
+  els.createButton.disabled = busy;
+}
+
+function clearSocketSilently() {
+  if (!ws) return;
+  const old = ws;
+  ws = null;
+  old.onopen = null;
+  old.onmessage = null;
+  old.onclose = null;
+  old.onerror = null;
+  try {
+    old.close();
+  } catch {
+    // ignore
+  }
+}
+
+function connectJoin({code, name, token: useToken, isReconnect = false}) {
+  clearSocketSilently();
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  manualClose = false;
+  joined = false;
+  lastJoinAttempt = {code: code || '', name, token: useToken || null, isReconnect};
+  if (!isReconnect) {
+    state = null;
+    clockOffset = 0;
+    activeTurnKey = null;
+    lastInputTurnKey = null;
+    localShapes = [];
+    currentShape = null;
+    pointer = null;
+  }
+  els.connectionStatus.textContent = isReconnect ? '重连中…' : '连接中…';
+  els.connectionStatus.className = 'status';
+  els.joinError.textContent = '';
+  setJoinBusy(true);
+
+  const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss://' : 'ws://'}${location.host}/ws`);
+  ws = socket;
+  socket.onopen = () => {
+    if (ws !== socket) return;
+    const msg = {type: 'join', roomCode: code || '', name, kind: 'human'};
+    if (useToken) msg.token = useToken;
+    socket.send(JSON.stringify(msg));
+  };
+  socket.onmessage = event => {
+    if (ws !== socket) return;
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    handleMessage(msg);
+  };
+  socket.onclose = event => {
+    if (ws !== socket) return;
+    ws = null;
+    joined = false;
+    setJoinBusy(false);
+    if (manualClose) return;
+    if (event.code === 4001) {
+      failToJoin('这个玩家已在另一个窗口连接，请关闭重复窗口后重新加入。');
+      return;
+    }
+    if (state || reconnecting) {
+      reconnecting = true;
+      els.connectionStatus.textContent = '连接断开，重连中…';
+      els.connectionStatus.className = 'status bad';
+      scheduleReconnect();
+    } else {
+      failToJoin('无法连接游戏服务器，请检查网络后重试。');
+    }
+  };
+  socket.onerror = () => {};
+}
+
+function scheduleReconnect() {
+  if (manualClose) return;
+  clearTimeout(reconnectTimer);
+  const delay = reconnectDelay;
+  reconnectDelay = Math.min(reconnectDelay * 2, 10000);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (manualClose || joined) return;
+    reconnecting = true;
+    connectJoin({code: roomCode, name: playerName, token, isReconnect: true});
+  }, delay);
+}
+
+function failToJoin(message) {
+  clearSocketSilently();
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  manualClose = false;
+  reconnecting = false;
+  joined = false;
+  state = null;
+  token = null;
+  activeTurnKey = null;
+  lastInputTurnKey = null;
+  localShapes = [];
+  currentShape = null;
+  pointer = null;
+  if (roomCode) clearSession(roomCode, playerName);
+  els.joinView.hidden = false;
+  els.roomView.hidden = true;
+  els.joinError.textContent = message;
+  els.connectionStatus.textContent = '未连接';
+  els.connectionStatus.className = 'status';
+  setJoinBusy(false);
+}
+
+function handleMessage(msg) {
+  switch (msg.type) {
+    case 'welcome': {
+      token = msg.token;
+      roomCode = msg.roomCode;
+      joined = true;
+      reconnecting = false;
+      reconnectDelay = 1000;
+      manualClose = false;
+      setJoinBusy(false);
+      const name = msg.state?.you?.name || playerName;
+      playerName = name;
+      saveSession(roomCode, {token, name});
+      els.joinView.hidden = true;
+      els.roomView.hidden = false;
+      els.connectionStatus.textContent = '已连接';
+      els.connectionStatus.className = 'status ok';
+      try {
+        history.replaceState(null, '', `${location.pathname}?room=${encodeURIComponent(roomCode)}`);
+      } catch {
+        // ignore
+      }
+      applyState(msg.state, {forceSync: true});
+      return;
+    }
+    case 'state':
+      applyState(msg);
+      return;
+    case 'drawing':
+      handleRemoteDrawing(msg);
+      return;
+    case 'guess':
+      handleGuessEvent(msg);
+      return;
+    case 'error':
+      if (!joined) {
+        if (msg.code === 'INVALID_TOKEN' && lastJoinAttempt?.token) {
+          const {code, name, isReconnect} = lastJoinAttempt;
+          if (code) clearSession(code, name);
+          connectJoin({code, name, token: null, isReconnect});
+          return;
+        }
+        failToJoin(msg.message || '加入房间失败。');
+      } else {
+        showToast(msg.message || '操作失败。');
+      }
+      return;
+    case 'ping':
+      send({type: 'pong', t: msg.t});
+      return;
+    case 'ack':
+    case 'pong':
+      return;
+    default:
+      return;
+  }
+}
+
+function applyState(rawState, {forceSync = false} = {}) {
+  if (!rawState) return;
+  state = rawState;
+  clockOffset = state.serverNow - Date.now();
+  const phase = state.room.phase;
+  const turnKey = (phase === 'drawing' || phase === 'reveal')
+    ? `${state.room.turnIndex}:${state.room.round}:${state.turn?.drawerId}`
+    : null;
+  const isLocalDrawer = phase === 'drawing' && state.turn?.drawerId === state.you.id;
+
+  if (turnKey !== activeTurnKey || !isLocalDrawer || forceSync) {
+    localShapes = structuredClone(state.drawing?.shapes || []);
+    currentShape = null;
+    pointer = null;
+  }
+  const turnChanged = turnKey !== activeTurnKey;
+  activeTurnKey = turnKey;
+
+  if (turnKey !== lastInputTurnKey) {
+    lastInputTurnKey = turnKey;
+    els.guessInput.value = '';
+  }
+  if (turnChanged) {
+    els.guessInput.value = '';
+    els.guessHint.textContent = '';
+  }
+  render();
+}
+
+function handleRemoteDrawing(msg) {
+  if (!state) return;
+  state.drawing = {drawerId: msg.drawerId, revision: msg.revision, shapes: msg.shapes};
+  const isLocalDrawer = state.room.phase === 'drawing' && state.turn?.drawerId === state.you.id;
+  if (!isLocalDrawer) {
+    localShapes = structuredClone(msg.shapes || []);
+    currentShape = null;
+    renderCanvas();
+  }
+}
+
+function handleGuessEvent(msg) {
+  if (!state) return;
+  const {type, ...message} = msg;
+  if (!Array.isArray(state.messages)) state.messages = [];
+  if (!state.messages.some(item => item.id === message.id)) {
+    state.messages.push(message);
+    if (state.messages.length > 100) state.messages.shift();
+  }
+  renderMessages();
+}
+
+function canDraw() {
+  return Boolean(
+    state &&
+    joined &&
+    state.room.phase === 'drawing' &&
+    state.turn &&
+    state.turn.drawerId === state.you.id
+  );
+}
+
+function render() {
+  if (!state) return;
+  els.roomCode.textContent = state.room.code || roomCode;
+  renderBanner();
+  renderPlayers();
+  renderMessages();
+  renderSettingsUI();
+  renderLobbyAndFinished();
+  renderDrawTools();
+  renderCanvasOverlay();
+  renderGuessUI();
+  renderCanvas();
+  updateTimer();
+}
+
+function renderBanner() {
+  const phase = state.room.phase;
+  let html = '';
+  if (phase === 'lobby') {
+    html = `<strong>等待开始</strong><span class="meta">房间里有 ${state.players.length} 名玩家</span>`;
+  } else if (phase === 'drawing') {
+    const turn = state.turn;
+    const isDrawer = turn.drawerId === state.you.id;
+    if (isDrawer) {
+      html = `<strong>轮到你作画</strong><span class="secret">${esc(turn.word)}</span><span class="meta">${esc(turn.category)} · ${turn.length} 字</span><span id="timerText" class="timer"></span>`;
+    } else {
+      const chars = Array.from({length: turn.length}, (_, index) => {
+        return turn.hint && turn.hint.index === index ? esc(turn.hint.char) : '＿';
+      });
+      html = `<strong>${esc(turn.drawerName)} 正在作画</strong><span class="meta">${esc(turn.category)} · ${turn.length} 字</span><span class="pattern">${chars.join(' ')}</span><span id="timerText" class="timer"></span>`;
+    }
+  } else if (phase === 'reveal') {
+    const result = state.result;
+    const winnerPoints = result?.winnerId != null ? result.points?.[result.winnerId] : null;
+    const drawerPoints = result?.points?.[state.turn?.drawerId];
+    let extra = '';
+    if (result?.winnerName) {
+      extra = `答案：${esc(result.answer)} · ${esc(result.winnerName)} 猜中${winnerPoints != null ? ` +${winnerPoints} 分` : ''}${drawerPoints != null ? ` · 画手 +${drawerPoints} 分` : ''}`;
+    } else if (result?.reason === 'timeout') {
+      extra = `答案：${esc(result.answer)} · 时间到，没有人猜中`;
+    } else {
+      extra = `答案：${esc(result?.answer)} · 本轮已跳过`;
+    }
+    html = `<strong>本轮结束</strong><span class="meta">${extra}</span><span id="timerText" class="timer"></span>`;
+  } else if (phase === 'finished') {
+    html = `<strong>本局结束</strong><span class="meta">最终排名已更新</span>`;
+  }
+  els.banner.innerHTML = html;
+}
+
+function renderPlayers() {
+  els.playersList.innerHTML = state.players.map(player => {
+    const classes = ['player-row'];
+    if (player.id === state.you.id) classes.push('me');
+    if (!player.connected) classes.push('offline');
+    const badges = [];
+    if (player.isHost) badges.push('<span class="badge host">房主</span>');
+    if (player.kind === 'agent') badges.push('<span class="badge agent">Agent</span>');
+    if (!player.connected) badges.push('<span class="badge offline">掉线</span>');
+    return `<li class="${classes.join(' ')}"><span class="p-name">${esc(player.name)}</span>${badges.join('')}<span class="p-score">${player.score}</span></li>`;
+  }).join('');
+}
+
+function renderMessages() {
+  const messages = state.messages || [];
+  els.messages.innerHTML = messages.map(message => {
+    if (message.kind === 'system') return `<div class="msg system">${esc(message.text)}</div>`;
+    if (message.kind === 'hint') return `<div class="msg hint">${esc(message.text)}</div>`;
+    if (message.kind === 'answer') return `<div class="msg answer">${esc(message.text)}</div>`;
+    if (message.kind === 'guess') {
+      return `<div class="msg guess${message.correct ? ' correct' : ''}"><span class="msg-name">${esc(message.name)}</span>：${esc(message.text)} ${message.correct ? '✅' : '❌'}</div>`;
+    }
+    return `<div class="msg">${esc(message.text || '')}</div>`;
+  }).join('');
+  els.messages.scrollTop = els.messages.scrollHeight;
+}
+
+function populateCategories() {
+  const desiredCategory = state?.room?.settings?.category || appConfig.defaults?.category || appConfig.categories[0]?.name;
+  const desiredLevel = state?.room?.settings?.level || appConfig.defaults?.level || 'easy';
+  els.categorySelect.innerHTML = appConfig.categories.map(category =>
+    `<option value="${esc(category.name)}">${esc(category.name)}</option>`
+  ).join('');
+  els.categorySelect.value = appConfig.categories.some(category => category.name === desiredCategory)
+    ? desiredCategory
+    : appConfig.categories[0].name;
+  populateLevels(els.categorySelect.value, desiredLevel);
+  if (appConfig.defaults) {
+    els.roundsSelect.value = String(state?.room?.settings?.rounds ?? appConfig.defaults.rounds ?? 1);
+    els.turnSecondsSelect.value = String(state?.room?.settings?.turnSeconds ?? appConfig.defaults.turnSeconds ?? 90);
+  }
+}
+
+function populateLevels(categoryName, preferredLevel) {
+  const category = appConfig.categories.find(item => item.name === categoryName) || appConfig.categories[0];
+  if (!category) return;
+  els.levelSelect.innerHTML = category.levels.map(level =>
+    `<option value="${esc(level.id)}">${esc(level.name)}${Number.isFinite(level.count) ? `（${level.count}）` : ''}</option>`
+  ).join('');
+  const level = category.levels.some(item => item.id === preferredLevel) ? preferredLevel : category.levels[0].id;
+  els.levelSelect.value = level;
+}
+
+function initSettingsControls() {
+  if (settingsInitialized) return;
+  settingsInitialized = true;
+  populateCategories();
+  els.categorySelect.addEventListener('change', () => {
+    populateLevels(els.categorySelect.value, 'easy');
+    sendSettings();
+  });
+  els.levelSelect.addEventListener('change', sendSettings);
+  els.roundsSelect.addEventListener('change', sendSettings);
+  els.turnSecondsSelect.addEventListener('change', sendSettings);
+}
+
+function sendSettings() {
+  if (!state || !state.you.isHost) return;
+  send({
+    type: 'update_settings',
+    settings: {
+      category: els.categorySelect.value,
+      level: els.levelSelect.value,
+      rounds: Number(els.roundsSelect.value),
+      turnSeconds: Number(els.turnSecondsSelect.value)
+    }
+  });
+}
+
+function renderSettingsUI() {
+  const phase = state.room.phase;
+  const canEdit = state.you.isHost && (phase === 'lobby' || phase === 'finished');
+  const settings = state.room.settings;
+  els.categorySelect.value = settings.category;
+  populateLevels(settings.category, settings.level);
+  els.levelSelect.value = settings.level;
+  els.roundsSelect.value = String(settings.rounds);
+  els.turnSecondsSelect.value = String(settings.turnSeconds);
+  for (const control of [els.categorySelect, els.levelSelect, els.roundsSelect, els.turnSecondsSelect]) {
+    control.disabled = !canEdit;
+  }
+}
+
+function renderLobbyAndFinished() {
+  const phase = state.room.phase;
+  const isHost = state.you.isHost;
+  const connectedCount = state.players.filter(player => player.connected).length;
+  const showLobby = phase === 'lobby' || phase === 'finished';
+  els.lobbyPanel.hidden = !showLobby;
+  els.finishedPanel.hidden = phase !== 'finished';
+  els.hostControls.hidden = !(phase === 'drawing' && isHost);
+
+  if (showLobby) {
+    els.lobbyTitle.textContent = phase === 'finished' ? '准备下一局' : '房间大厅';
+    if (phase === 'finished') {
+      els.lobbyHint.textContent = isHost
+        ? '可以调整题库和轮数，然后开始下一局。'
+        : '等待房主开始下一局。';
+    } else if (isHost) {
+      els.lobbyHint.textContent = connectedCount < 2
+        ? '至少需要 2 名玩家才能开始，邀请朋友或让本地 MCP Agent 加入。'
+        : '设置由房主调整；准备好后点击开始游戏。';
+    } else {
+      els.lobbyHint.textContent = '等待房主开始游戏。';
+    }
+    els.startButton.textContent = phase === 'finished' ? '再来一局' : '开始游戏';
+    const canStart = isHost && connectedCount >= 2;
+    els.startButton.disabled = !canStart;
+    els.startButton.title = !isHost ? '只有房主可以开始游戏' : (connectedCount < 2 ? '至少需要 2 名玩家' : '');
+  }
+
+  if (phase === 'finished') {
+    const ranking = [...state.players].sort((a, b) => b.score - a.score);
+    els.finalRanking.innerHTML = ranking.map((player, index) =>
+      `<div class="rank-row"><span class="rank">#${index + 1}</span><span class="rank-name">${esc(player.name)}${player.kind === 'agent' ? ' <span class="badge agent">Agent</span>' : ''}</span><span class="rank-score">${player.score} 分</span></div>`
+    ).join('');
+  }
+}
+
+function renderDrawTools() {
+  const drawing = canDraw();
+  els.drawTools.hidden = !drawing;
+  els.board.classList.toggle('can-draw', drawing);
+  if (!drawing && pointer) {
+    pointer = null;
+    currentShape = null;
+  }
+}
+
+function renderCanvasOverlay() {
+  if (state.room.phase === 'lobby') {
+    els.canvasOverlay.hidden = false;
+    els.canvasOverlay.textContent = state.you.isHost && state.players.filter(p => p.connected).length < 2
+      ? '把房间链接发给朋友，或让本地 Agent 加入后开始'
+      : '等待房主开始游戏';
+  } else {
+    els.canvasOverlay.hidden = true;
+  }
+}
+
+function renderGuessUI() {
+  const phase = state.room.phase;
+  const isDrawer = phase === 'drawing' && state.turn?.drawerId === state.you.id;
+  const canGuess = phase === 'drawing' && !isDrawer;
+  els.guessInput.disabled = !canGuess;
+  els.guessButton.disabled = !canGuess;
+  if (phase === 'drawing') {
+    els.guessInput.placeholder = isDrawer ? '你是画手，不能猜词' : '输入你的猜测…';
+    els.guessHint.textContent = isDrawer ? '你是本轮画手，其他玩家正在猜你的画。' : '看画猜词，猜中立即结束本轮并获得分数。';
+  } else if (phase === 'reveal') {
+    els.guessInput.placeholder = '本轮已结束';
+    els.guessHint.textContent = '等待下一轮开始…';
+  } else if (phase === 'lobby') {
+    els.guessInput.placeholder = '游戏开始后在这里猜词';
+    els.guessHint.textContent = '至少 2 名玩家后由房主开始游戏。';
+  } else {
+    els.guessInput.placeholder = '本局已结束';
+    els.guessHint.textContent = '等待房主开始下一局。';
+  }
+}
+
+function renderCanvas() {
+  paint(els.board, [...localShapes, ...(currentShape ? [currentShape] : [])]);
+}
+
+function updateTimer() {
+  const timer = $('timerText');
+  if (!timer) return;
+  const deadline = state?.room?.deadline;
+  if (deadline == null) {
+    timer.textContent = '';
+    return;
+  }
+  const remaining = Math.max(0, Math.ceil((deadline - (Date.now() + clockOffset)) / 1000));
+  timer.textContent = `⏱ ${remaining}s`;
+}
+
+function canvasPoint(event) {
+  const rect = els.board.getBoundingClientRect();
+  let x = ((event.clientX - rect.left) / rect.width) * W;
+  let y = ((event.clientY - rect.top) / rect.height) * H;
+  x = Math.max(0, Math.min(W, x));
+  y = Math.max(0, Math.min(H, y));
+  return [Math.round(x * 10) / 10, Math.round(y * 10) / 10];
+}
+
+function scheduleDrawingSend() {
+  const now = performance.now();
+  const wait = Math.max(0, 70 - (now - lastSentAt));
+  if (wait <= 0) {
+    sendDrawingNow();
+  } else if (!sendTimer) {
+    sendTimer = setTimeout(() => {
+      sendTimer = null;
+      sendDrawingNow();
+    }, wait);
+  }
+}
+
+function sendDrawingNow() {
+  if (sendTimer) {
+    clearTimeout(sendTimer);
+    sendTimer = null;
+  }
+  if (!canDraw()) return;
+  const shapes = localShapes.slice();
+  if (currentShape && currentShape.points.length >= 2) shapes.push(currentShape);
+  if (shapes.length > 450) shapes.length = 450;
+  lastSentAt = performance.now();
+  send({type: 'submit_drawing', shapes});
+}
+
+function finishStroke(event) {
+  if (!pointer) return;
+  if (event && pointer.pointerId !== event.pointerId) return;
+  const shape = currentShape;
+  pointer = null;
+  currentShape = null;
+  if (shape) {
+    if (shape.points.length < 2) {
+      const [x, y] = shape.points[0];
+      shape.points.push([Math.min(W, x + 1), y]);
+    }
+    if (localShapes.length < 450) localShapes.push(shape);
+  }
+  renderCanvas();
+  sendDrawingNow();
+}
+
+function bindPointerEvents() {
+  els.board.addEventListener('pointerdown', event => {
+    if (!canDraw()) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    if (localShapes.length >= 450) {
+      showToast('画布最多 450 个图形，请先撤销或清空一些。');
+      return;
+    }
+    event.preventDefault();
+    const [x, y] = canvasPoint(event);
+    pointer = {pointerId: event.pointerId};
+    currentShape = {
+      type: 'line',
+      points: [[x, y]],
+      color: els.colorInput.value,
+      width: Math.max(1, Math.min(45, Number(els.widthInput.value) || 6))
+    };
+    try {
+      els.board.setPointerCapture(event.pointerId);
+    } catch {
+      // ignore
+    }
+    renderCanvas();
+  });
+
+  els.board.addEventListener('pointermove', event => {
+    if (!pointer || pointer.pointerId !== event.pointerId || !currentShape) return;
+    event.preventDefault();
+    const [x, y] = canvasPoint(event);
+    const points = currentShape.points;
+    const [lastX, lastY] = points[points.length - 1];
+    if (Math.hypot(x - lastX, y - lastY) < 1.2) return;
+    if (points.length >= 1800) return;
+    points.push([x, y]);
+    renderCanvas();
+    scheduleDrawingSend();
+  });
+
+  els.board.addEventListener('pointerup', finishStroke);
+  els.board.addEventListener('pointercancel', finishStroke);
+}
+
+function resetRoomUi() {
+  els.banner.innerHTML = '';
+  els.playersList.innerHTML = '';
+  els.messages.innerHTML = '';
+  els.finalRanking.innerHTML = '';
+  els.drawTools.hidden = true;
+  els.lobbyPanel.hidden = true;
+  els.finishedPanel.hidden = true;
+  els.hostControls.hidden = true;
+  els.canvasOverlay.hidden = true;
+  els.board.classList.remove('can-draw');
+  els.guessInput.value = '';
+  els.guessInput.disabled = true;
+  els.guessButton.disabled = true;
+  els.toast.hidden = true;
+}
+
+async function loadConfig() {
+  try {
+    const response = await fetch('/api/config', {cache: 'no-store'});
+    if (!response.ok) return;
+    const config = await response.json();
+    if (Array.isArray(config.categories) && config.categories.length) {
+      appConfig = config;
+      initSettingsControls();
+      populateCategories();
+      if (state) renderSettingsUI();
+    }
+  } catch {
+    // Keep fallback categories.
+  }
+}
+
+function bindEvents() {
+  els.joinForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const name = els.nameInput.value.trim();
+    if (!name) {
+      els.joinError.textContent = '请先填写昵称。';
+      return;
+    }
+    const code = els.roomInput.value.trim().toUpperCase();
+    playerName = name;
+    let useToken = null;
+    if (code) {
+      const saved = readSession(code);
+      if (saved && saved.name === name) useToken = saved.token;
+    }
+    connectJoin({code, name, token: useToken});
+  });
+
+  els.createButton.addEventListener('click', () => {
+    const name = els.nameInput.value.trim();
+    if (!name) {
+      els.joinError.textContent = '请先填写昵称。';
+      return;
+    }
+    playerName = name;
+    els.roomInput.value = '';
+    connectJoin({code: '', name, token: null});
+  });
+
+  els.leaveButton.addEventListener('click', () => {
+    if (!confirm('确定离开房间？')) return;
+    manualClose = true;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    reconnecting = false;
+    joined = false;
+    clearSocketSilently();
+    if (roomCode) clearSession(roomCode, playerName);
+    token = null;
+    state = null;
+    roomCode = '';
+    playerName = '';
+    activeTurnKey = null;
+    lastInputTurnKey = null;
+    localShapes = [];
+    currentShape = null;
+    pointer = null;
+    try {
+      history.replaceState(null, '', location.pathname);
+    } catch {
+      // ignore
+    }
+    resetRoomUi();
+    els.roomView.hidden = true;
+    els.joinView.hidden = false;
+    els.connectionStatus.textContent = '未连接';
+    els.connectionStatus.className = 'status';
+    els.roomInput.value = '';
+    els.joinError.textContent = '';
+    setJoinBusy(false);
+  });
+
+  els.copyLinkButton.addEventListener('click', async () => {
+    if (!roomCode) return;
+    const url = `${location.origin}${location.pathname}?room=${encodeURIComponent(roomCode)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast('已复制邀请链接');
+    } catch {
+      showToast(url, 4000);
+    }
+  });
+
+  els.startButton.addEventListener('click', () => {
+    if (els.startButton.disabled) return;
+    send({type: 'start_game'});
+  });
+
+  els.skipButton.addEventListener('click', () => {
+    if (!confirm('跳过本轮并公布答案？')) return;
+    send({type: 'host_skip'});
+  });
+
+  els.guessForm.addEventListener('submit', event => {
+    event.preventDefault();
+    if (!state || !joined) return;
+    if (state.room.phase !== 'drawing' || state.turn?.drawerId === state.you.id) return;
+    const text = els.guessInput.value.trim();
+    if (!text) return;
+    if (send({type: 'submit_guess', text})) els.guessInput.value = '';
+  });
+
+  els.undoButton.addEventListener('click', () => {
+    if (!canDraw()) return;
+    if (currentShape) {
+      pointer = null;
+      currentShape = null;
+    }
+    if (!localShapes.length) return;
+    localShapes.pop();
+    renderCanvas();
+    sendDrawingNow();
+  });
+
+  els.clearButton.addEventListener('click', () => {
+    if (!canDraw()) return;
+    localShapes = [];
+    currentShape = null;
+    pointer = null;
+    renderCanvas();
+    sendDrawingNow();
+  });
+
+  els.widthInput.addEventListener('input', () => {
+    els.widthLabel.textContent = els.widthInput.value;
+  });
+
+  bindPointerEvents();
+}
+
+function boot() {
+  bindEvents();
+  initSettingsControls();
+  els.guessInput.disabled = true;
+  els.guessButton.disabled = true;
+  loadConfig();
+
+  const params = new URLSearchParams(location.search);
+  const urlRoom = (params.get('room') || '').trim().toUpperCase();
+  if (urlRoom) {
+    els.roomInput.value = urlRoom;
+    const saved = readSession(urlRoom);
+    if (saved && saved.token && saved.name) {
+      els.nameInput.value = saved.name;
+      playerName = saved.name;
+      roomCode = urlRoom;
+      connectJoin({code: urlRoom, name: saved.name, token: saved.token, isReconnect: true});
+    }
+  }
+  setInterval(updateTimer, 250);
+}
+
+boot();

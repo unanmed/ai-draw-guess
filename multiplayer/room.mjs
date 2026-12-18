@@ -1,0 +1,542 @@
+import {randomUUID, randomBytes, randomInt, timingSafeEqual} from 'node:crypto';
+import {
+  CATEGORIES,
+  getWordLevels,
+  getWordPool,
+  judgeGuess
+} from '../lib/words.mjs';
+import {validateShapes, DrawingFormatError} from '../lib/shapes.mjs';
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  category: '动物',
+  level: 'easy',
+  rounds: 1,
+  turnSeconds: 90
+});
+
+const MAX_PLAYERS_HARD_LIMIT = 16;
+const MAX_NAME_LENGTH = 20;
+const MAX_MESSAGE_HISTORY = 100;
+const GUESS_COOLDOWN_MS = 300;
+
+function fail(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+function cleanName(value) {
+  const name = String(value ?? '').trim().replace(/\s+/g, ' ');
+  const length = Array.from(name).length;
+  if (length < 1 || length > MAX_NAME_LENGTH) {
+    throw fail('BAD_NAME', `昵称需要 1–${MAX_NAME_LENGTH} 个字符。`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(name)) {
+    throw fail('BAD_NAME', '昵称包含不可用字符。');
+  }
+  return name;
+}
+
+function shuffle(list) {
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+}
+
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+export function validateSettings(input, current = DEFAULT_SETTINGS) {
+  const next = {...current};
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw fail('BAD_SETTINGS', '房间设置格式无效。');
+  }
+  if ('category' in input) next.category = input.category;
+  if ('level' in input) next.level = input.level;
+  else if ('category' in input && input.category !== current.category) next.level = 'easy';
+  if ('rounds' in input) next.rounds = input.rounds;
+  if ('turnSeconds' in input) next.turnSeconds = input.turnSeconds;
+
+  let levels;
+  try {
+    levels = getWordLevels(next.category);
+  } catch (error) {
+    throw fail('BAD_SETTINGS', error.message);
+  }
+  if (!levels.some(level => level.id === next.level)) {
+    throw fail('BAD_SETTINGS', '难度选项无效。');
+  }
+  if (!Number.isInteger(next.rounds) || next.rounds < 1 || next.rounds > 5) {
+    throw fail('BAD_SETTINGS', '每人作画轮数需要在 1–5 之间。');
+  }
+  if (!Number.isInteger(next.turnSeconds) || next.turnSeconds < 30 || next.turnSeconds > 180) {
+    throw fail('BAD_SETTINGS', '每轮时间需要在 30–180 秒之间。');
+  }
+  return next;
+}
+
+export class Room {
+  constructor(code, {
+    maxPlayers = 8,
+    revealDelayMs = 4000,
+    now = () => Date.now(),
+    onChange = null
+  } = {}) {
+    this.code = code;
+    this.maxPlayers = Math.max(2, Math.min(MAX_PLAYERS_HARD_LIMIT, maxPlayers));
+    this.revealDelayMs = revealDelayMs;
+    this.now = now;
+    this.onChange = onChange;
+
+    this.players = new Map();
+    this.hostId = null;
+    this.phase = 'lobby';
+    this.settings = {...DEFAULT_SETTINGS};
+
+    this.order = [];
+    this.deck = [];
+    this.round = 0;
+    this.rounds = 0;
+    this.turnIndex = -1;
+    this.totalTurns = 0;
+    this.drawerId = null;
+    this.word = null;
+
+    this.shapes = [];
+    this.revision = 0;
+    this.turnStartedAt = 0;
+    this.turnEndsAt = 0;
+    this.revealEndsAt = 0;
+    this.hint = null;
+    this.result = null;
+
+    this.messages = [];
+    this.nextMessageId = 1;
+    this.lastActivity = this.now();
+
+    this.turnTimer = null;
+    this.hintTimer = null;
+    this.nextTimer = null;
+  }
+
+  touch() {
+    this.lastActivity = this.now();
+  }
+
+  changed() {
+    this.touch();
+    if (typeof this.onChange === 'function') {
+      try {
+        this.onChange(this);
+      } catch {
+        // A broken observer must never break the room state machine.
+      }
+    }
+  }
+
+  addMessage(kind, fields = {}) {
+    const message = {
+      id: this.nextMessageId++,
+      at: this.now(),
+      kind,
+      ...fields
+    };
+    this.messages.push(message);
+    if (this.messages.length > MAX_MESSAGE_HISTORY) {
+      this.messages.splice(0, this.messages.length - MAX_MESSAGE_HISTORY);
+    }
+    return message;
+  }
+
+  findByToken(token) {
+    if (typeof token !== 'string' || !token) return null;
+    for (const player of this.players.values()) {
+      if (safeEqual(player.token, token)) return player;
+    }
+    return null;
+  }
+
+  getPlayer(playerId) {
+    const player = this.players.get(playerId);
+    if (!player) throw fail('NO_PLAYER', '玩家不存在。');
+    return player;
+  }
+
+  requireHost(playerId) {
+    if (playerId !== this.hostId) {
+      throw fail('NOT_HOST', '只有房主可以执行这个操作。');
+    }
+  }
+
+  reassignHost() {
+    if (this.hostId && this.players.get(this.hostId)?.connected) return;
+    const next = [...this.players.values()].find(player => player.connected);
+    if (next) this.hostId = next.id;
+  }
+
+  join({name, token, kind = 'human'} = {}) {
+    this.touch();
+    const existing = this.findByToken(token);
+    if (existing) {
+      existing.connected = true;
+      this.reassignHost();
+      if (this.phase === 'drawing' || this.phase === 'reveal') {
+        this.addMessage('system', {text: `${existing.name} 重新连接`});
+      }
+      return {player: existing, reconnected: true};
+    }
+    if (token) {
+      throw fail('INVALID_TOKEN', '重连凭证已失效，请重新加入房间。');
+    }
+    if (this.phase !== 'lobby' && this.phase !== 'finished') {
+      throw fail('ROOM_IN_GAME', '游戏进行中，暂时不能加入新玩家。');
+    }
+    if (this.players.size >= this.maxPlayers) {
+      throw fail('ROOM_FULL', `房间已满（最多 ${this.maxPlayers} 人）。`);
+    }
+    const clean = cleanName(name);
+    if ([...this.players.values()].some(player => player.name.toLowerCase() === clean.toLowerCase())) {
+      throw fail('NAME_TAKEN', '这个昵称已经被占用了，请换一个。');
+    }
+    const player = {
+      id: randomUUID(),
+      token: randomBytes(24).toString('hex'),
+      name: clean,
+      kind: kind === 'agent' ? 'agent' : 'human',
+      connected: true,
+      score: 0,
+      lastGuessAt: 0,
+      joinedAt: this.now()
+    };
+    this.players.set(player.id, player);
+    if (!this.hostId) this.hostId = player.id;
+    if (this.phase === 'lobby' || this.phase === 'finished') {
+      this.addMessage('system', {text: `${player.name} 加入了房间`});
+    }
+    return {player, reconnected: false};
+  }
+
+  disconnect(playerId) {
+    const player = this.players.get(playerId);
+    if (!player) return {removed: false, empty: true};
+    player.connected = false;
+    this.touch();
+    if (this.phase === 'lobby' || this.phase === 'finished') {
+      this.players.delete(playerId);
+      this.addMessage('system', {text: `${player.name} 离开了房间`});
+      if (this.hostId === playerId) this.hostId = null;
+      this.reassignHost();
+      this.changed();
+      return {removed: true, empty: this.players.size === 0};
+    }
+    this.addMessage('system', {text: `${player.name} 暂时掉线`});
+    if (this.hostId === playerId) {
+      this.hostId = null;
+      this.reassignHost();
+    }
+    this.changed();
+    return {removed: false, empty: [...this.players.values()].every(p => !p.connected)};
+  }
+
+  updateSettings(actorId, input) {
+    this.requireHost(actorId);
+    if (this.phase !== 'lobby' && this.phase !== 'finished') {
+      throw fail('BAD_PHASE', '游戏进行中不能修改设置。');
+    }
+    this.settings = validateSettings(input, this.settings);
+    this.changed();
+    return {...this.settings};
+  }
+
+  start(actorId) {
+    this.requireHost(actorId);
+    if (this.phase !== 'lobby' && this.phase !== 'finished') {
+      throw fail('BAD_PHASE', '当前不能开始新游戏。');
+    }
+    for (const [id, player] of [...this.players.entries()]) {
+      if (!player.connected) {
+        this.players.delete(id);
+        if (this.hostId === id) this.hostId = null;
+      }
+    }
+    this.reassignHost();
+    this.requireHost(actorId);
+    if (this.players.size < 2) {
+      throw fail('TOO_FEW_PLAYERS', '至少需要 2 名玩家才能开始（朋友或 Agent 均可）。');
+    }
+    const totalTurns = this.players.size * this.settings.rounds;
+    const pool = getWordPool(this.settings.category, this.settings.level);
+    if (pool.length < totalTurns) {
+      throw fail('NOT_ENOUGH_WORDS', `这个题库只有 ${pool.length} 个词，不够本局使用，请减少轮数。`);
+    }
+
+    clearTimeout(this.turnTimer);
+    clearTimeout(this.hintTimer);
+    clearTimeout(this.nextTimer);
+    this.turnTimer = this.hintTimer = this.nextTimer = null;
+
+    for (const player of this.players.values()) {
+      player.score = 0;
+      player.lastGuessAt = 0;
+    }
+    this.deck = shuffle(pool.slice()).slice(0, totalTurns);
+    this.rounds = this.settings.rounds;
+    this.totalTurns = totalTurns;
+    this.order = shuffle([...this.players.keys()]);
+    this.messages = [];
+    this.addMessage('system', {text: `新一局开始：${this.players.size} 名玩家，共 ${totalTurns} 题`});
+    this.beginTurn(0);
+    return this.result;
+  }
+
+  beginTurn(index) {
+    this.turnIndex = index;
+    this.drawerId = this.order[index];
+    this.round = Math.floor(index / this.order.length) + 1;
+    this.word = this.deck[index];
+    this.shapes = [];
+    this.revision++;
+    this.hint = null;
+    this.result = null;
+    this.phase = 'drawing';
+    const now = this.now();
+    this.turnStartedAt = now;
+    this.turnEndsAt = now + this.settings.turnSeconds * 1000;
+    this.revealEndsAt = 0;
+
+    clearTimeout(this.turnTimer);
+    clearTimeout(this.hintTimer);
+    clearTimeout(this.nextTimer);
+    this.turnTimer = this.hintTimer = this.nextTimer = null;
+
+    const drawer = this.getPlayer(this.drawerId);
+    this.addMessage('system', {
+      text: `第 ${this.round}/${this.rounds} 轮 · 第 ${index + 1}/${this.totalTurns} 题 · ${drawer.name} 作画`
+    });
+
+    this.turnTimer = setTimeout(() => {
+      this.turnTimer = null;
+      if (this.phase === 'drawing') this.endTurn('timeout');
+    }, this.settings.turnSeconds * 1000);
+    this.turnTimer.unref?.();
+
+    const chars = Array.from(this.word.answer);
+    if (chars.length >= 3) {
+      const revealIndex = randomInt(chars.length);
+      const delay = Math.max(0, Math.floor(this.settings.turnSeconds * 500));
+      this.hintTimer = setTimeout(() => {
+        this.hintTimer = null;
+        if (this.phase !== 'drawing') return;
+        const char = chars[revealIndex];
+        this.hint = {index: revealIndex, char};
+        this.addMessage('hint', {text: `提示：第 ${revealIndex + 1} 个字是「${char}」`});
+        this.changed();
+      }, delay);
+      this.hintTimer.unref?.();
+    }
+
+    this.changed();
+  }
+
+  endTurn(reason, {winner = null, guess = null, points = {}} = {}) {
+    if (this.phase !== 'drawing' || !this.word) {
+      throw fail('BAD_PHASE', '当前不在作画阶段。');
+    }
+    clearTimeout(this.turnTimer);
+    clearTimeout(this.hintTimer);
+    clearTimeout(this.nextTimer);
+    this.turnTimer = this.hintTimer = this.nextTimer = null;
+
+    const message = this.addMessage('answer', {text: `答案是「${this.word.answer}」`});
+    this.result = {
+      answer: this.word.answer,
+      category: this.word.category,
+      reason,
+      winnerId: winner?.id || null,
+      winnerName: winner?.name || null,
+      guess: guess?.text || null,
+      points: {...points},
+      revealedAt: this.now()
+    };
+    this.phase = 'reveal';
+    this.revealEndsAt = this.now() + this.revealDelayMs;
+
+    this.nextTimer = setTimeout(() => {
+      this.nextTimer = null;
+      if (this.phase !== 'reveal') return;
+      if (this.turnIndex + 1 >= this.totalTurns) {
+        this.phase = 'finished';
+        this.revealEndsAt = 0;
+        this.addMessage('system', {text: '本局结束'});
+        this.changed();
+      } else {
+        this.beginTurn(this.turnIndex + 1);
+      }
+    }, this.revealDelayMs);
+    this.nextTimer.unref?.();
+
+    this.changed();
+    return {message, result: this.result};
+  }
+
+  submitDrawing(playerId, inputShapes) {
+    this.getPlayer(playerId);
+    if (this.phase !== 'drawing') throw fail('BAD_PHASE', '当前不在作画阶段。');
+    if (playerId !== this.drawerId) throw fail('NOT_DRAWER', '只有本轮画手可以提交画面。');
+    if (!Array.isArray(inputShapes)) throw fail('BAD_DRAWING', 'shapes 必须是笔画数组。');
+    let shapes;
+    try {
+      shapes = inputShapes.length === 0 ? [] : validateShapes(inputShapes);
+    } catch (error) {
+      if (error instanceof DrawingFormatError) throw fail('BAD_DRAWING', error.message);
+      throw error;
+    }
+    if (JSON.stringify(shapes) === JSON.stringify(this.shapes)) {
+      return {changed: false, revision: this.revision, shapes};
+    }
+    this.shapes = shapes;
+    this.revision++;
+    this.touch();
+    return {changed: true, revision: this.revision, shapes};
+  }
+
+  submitGuess(playerId, rawText) {
+    const player = this.getPlayer(playerId);
+    if (this.phase !== 'drawing') throw fail('BAD_PHASE', '当前不在猜题阶段。');
+    if (playerId === this.drawerId) throw fail('DRAWER_CANNOT_GUESS', '画手不能猜自己的题。');
+    const text = String(rawText ?? '').trim();
+    if (!text || Array.from(text).length > 80) {
+      throw fail('BAD_GUESS', '答案需要 1–80 个字符。');
+    }
+    const now = this.now();
+    if (now - player.lastGuessAt < GUESS_COOLDOWN_MS) {
+      throw fail('RATE_LIMITED', '猜得太快了，请稍等一下。');
+    }
+    player.lastGuessAt = now;
+    const judged = judgeGuess(this.word, text);
+    if (!judged.correct) {
+      const message = this.addMessage('guess', {
+        playerId: player.id,
+        name: player.name,
+        text,
+        correct: false
+      });
+      this.touch();
+      return {correct: false, text, message};
+    }
+
+    const drawer = this.getPlayer(this.drawerId);
+    const remaining = Math.max(0, this.turnEndsAt - now);
+    const guesserPoints = 50 + Math.round(50 * remaining / (this.settings.turnSeconds * 1000));
+    const drawerPoints = 25;
+    player.score += guesserPoints;
+    drawer.score += drawerPoints;
+    const points = {[player.id]: guesserPoints, [drawer.id]: drawerPoints};
+    this.addMessage('guess', {
+      playerId: player.id,
+      name: player.name,
+      text,
+      correct: true
+    });
+    const ended = this.endTurn('guessed', {winner: player, guess: {text}, points});
+    return {
+      correct: true,
+      match: judged.match,
+      text,
+      points,
+      result: ended.result
+    };
+  }
+
+  hostSkip(actorId) {
+    this.requireHost(actorId);
+    if (this.phase !== 'drawing') throw fail('BAD_PHASE', '当前没有可跳过的回合。');
+    const ended = this.endTurn('skipped');
+    return ended.result;
+  }
+
+  snapshotFor(playerId) {
+    const me = this.getPlayer(playerId);
+    const activeTurn = this.phase === 'drawing' || this.phase === 'reveal';
+    const isDrawer = this.phase === 'drawing' && this.drawerId === playerId;
+    const drawer = this.drawerId ? this.players.get(this.drawerId) : null;
+    const len = this.word ? Array.from(this.word.answer).length : 0;
+    const deadline = this.phase === 'drawing'
+      ? this.turnEndsAt
+      : this.phase === 'reveal'
+        ? this.revealEndsAt
+        : null;
+
+    return {
+      serverNow: this.now(),
+      room: {
+        code: this.code,
+        phase: this.phase,
+        hostId: this.hostId,
+        maxPlayers: this.maxPlayers,
+        settings: {...this.settings},
+        round: this.round,
+        rounds: this.rounds,
+        turnIndex: this.turnIndex,
+        totalTurns: this.totalTurns,
+        deadline
+      },
+      you: {
+        id: me.id,
+        name: me.name,
+        kind: me.kind,
+        isHost: me.id === this.hostId
+      },
+      players: [...this.players.values()].map(player => ({
+        id: player.id,
+        name: player.name,
+        kind: player.kind,
+        connected: player.connected,
+        score: player.score,
+        isHost: player.id === this.hostId
+      })),
+      turn: activeTurn ? {
+        number: this.turnIndex + 1,
+        total: this.totalTurns,
+        round: this.round,
+        drawerId: this.drawerId,
+        drawerName: drawer?.name || '',
+        category: this.word?.category || '',
+        length: len,
+        ...(isDrawer ? {word: this.word?.answer} : {}),
+        hint: this.hint ? {...this.hint} : null,
+        startedAt: this.turnStartedAt,
+        endsAt: this.turnEndsAt
+      } : null,
+      drawing: {
+        drawerId: this.drawerId,
+        revision: this.revision,
+        shapes: this.shapes
+      },
+      result: (this.phase === 'reveal' || this.phase === 'finished') && this.result
+        ? {...this.result}
+        : null,
+      messages: this.messages.map(message => ({...message}))
+    };
+  }
+
+  isEmpty() {
+    return this.players.size === 0;
+  }
+
+  destroy() {
+    clearTimeout(this.turnTimer);
+    clearTimeout(this.hintTimer);
+    clearTimeout(this.nextTimer);
+    this.turnTimer = this.hintTimer = this.nextTimer = null;
+    this.onChange = null;
+  }
+}
+
+export {CATEGORIES};

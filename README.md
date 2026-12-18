@@ -2,6 +2,8 @@
 
 把 12 家 AI 请到同一张画桌：你画它们猜、它们画你猜，也可以一起玩画画接龙。角色有各自的性格、高清 Live2D 表情和赛后互怼。
 
+> 另含独立的多人在线模式（`npm run multi`）与本地 MCP Agent 接入：服务器只转发房间状态和消息，AI 在你本地 harness 里运行。详见 [docs/MULTIPLAYER.md](docs/MULTIPLAYER.md)。多人模式没有公开账号系统，只适合朋友间用房间码私有游玩。
+
 **本地运行 · 自带 API Key · 默认 OpenRouter · 中文界面**
 
 ## 快速开始

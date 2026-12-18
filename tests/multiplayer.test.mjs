@@ -1,0 +1,384 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import WebSocket from 'ws';
+import {Room, validateSettings, DEFAULT_SETTINGS} from '../multiplayer/room.mjs';
+import {createMultiplayerServer} from '../multiplayer/server.mjs';
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function makeRoom(options = {}) {
+  let clock = 1000;
+  const room = new Room('TEST01', {
+    revealDelayMs: 15,
+    now: () => clock,
+    ...options
+  });
+  return {
+    room,
+    advance(ms) {
+      clock += ms;
+    }
+  };
+}
+
+test('房间：设置校验与房主权限', () => {
+  assert.deepEqual(validateSettings({}, DEFAULT_SETTINGS), DEFAULT_SETTINGS);
+  assert.deepEqual(validateSettings({category: '成语', level: 'challenge', rounds: 3, turnSeconds: 120}), {
+    category: '成语',
+    level: 'challenge',
+    rounds: 3,
+    turnSeconds: 120
+  });
+  assert.equal(validateSettings({category: '动物'}, {category: '成语', level: 'challenge', rounds: 1, turnSeconds: 90}).level, 'easy');
+  assert.throws(() => validateSettings({category: '不存在'}), /分类/);
+  assert.throws(() => validateSettings({level: 'bad'}), /难度/);
+  assert.throws(() => validateSettings({rounds: 0}), /轮数/);
+  assert.throws(() => validateSettings({rounds: 6}), /轮数/);
+  assert.throws(() => validateSettings({turnSeconds: 10}), /时间/);
+  assert.throws(() => validateSettings({turnSeconds: 181}), /时间/);
+
+  const {room} = makeRoom();
+  const host = room.join({name: '房主'}).player;
+  const guest = room.join({name: '朋友'}).player;
+  assert.equal(room.hostId, host.id);
+  assert.throws(() => room.updateSettings(guest.id, {rounds: 2}), /房主/);
+  assert.throws(() => room.start(guest.id), /房主/);
+  assert.deepEqual(room.updateSettings(host.id, {category: '成语', level: 'normal', rounds: 2, turnSeconds: 60}), {
+    category: '成语',
+    level: 'normal',
+    rounds: 2,
+    turnSeconds: 60
+  });
+});
+
+test('房间：加入限制、重连与大厅离开', () => {
+  const {room} = makeRoom({maxPlayers: 3});
+  const host = room.join({name: '  Alice  '}).player;
+  assert.equal(host.name, 'Alice');
+  assert.throws(() => room.join({name: 'alice'}), /占用/);
+  assert.throws(() => room.join({name: ''}), /昵称/);
+  const guest = room.join({name: 'Bob', kind: 'agent'}).player;
+  assert.equal(guest.kind, 'agent');
+  room.join({name: 'Carol'});
+  assert.throws(() => room.join({name: 'Dave'}), /已满/);
+
+  // 大厅掉线直接移除；重连 token 可以恢复
+  const removed = room.disconnect(guest.id);
+  assert.equal(removed.removed, true);
+  assert.equal(room.players.has(guest.id), false);
+  assert.throws(() => room.join({name: 'Bob', token: guest.token}), /失效/);
+  const rejoined = room.join({name: 'Bob', token: host.token});
+  assert.equal(rejoined.reconnected, true);
+  assert.equal(rejoined.player.id, host.id);
+
+  // 房主离开后自动移交
+  room.disconnect(host.id);
+  assert.ok(room.hostId);
+  assert.notEqual(room.hostId, host.id);
+});
+
+test('房间：经典轮流画猜、计分、答案保密与下一轮', async () => {
+  const clock = {value: 1000};
+  const room = new Room('ROOM01', {revealDelayMs: 15, now: () => clock.value});
+  const host = room.join({name: '甲'}).player;
+  const guest = room.join({name: '乙'}).player;
+  room.start(host.id);
+  assert.equal(room.phase, 'drawing');
+  assert.equal(room.totalTurns, 2);
+  assert.equal(room.turnIndex, 0);
+
+  const drawerId = room.drawerId;
+  const guesser = drawerId === host.id ? guest : host;
+  const drawer = drawerId === host.id ? host : guest;
+  const drawerState = room.snapshotFor(drawer.id);
+  const guesserState = room.snapshotFor(guesser.id);
+  assert.equal(typeof drawerState.turn.word, 'string');
+  assert.ok(drawerState.turn.word.length > 0);
+  assert.equal(guesserState.turn.word, undefined);
+  assert.equal(JSON.stringify(guesserState).includes(`"${drawerState.turn.word}"`), false);
+  assert.equal(guesserState.turn.category, drawerState.turn.category);
+  assert.equal(guesserState.turn.length, Array.from(drawerState.turn.word).length);
+
+  assert.throws(() => room.submitDrawing(guesser.id, [{type: 'line', points: [[0, 0], [1, 1]]}]), /画手/);
+  assert.throws(() => room.submitDrawing(drawer.id, [{type: 'line', points: [[2000, 0], [1, 1]]}]), /超出画布/);
+
+  const shape = {type: 'line', points: [[10, 10], [30, 30]], color: '#202633', width: 5};
+  const first = room.submitDrawing(drawer.id, [shape]);
+  assert.equal(first.changed, true);
+  assert.equal(room.shapes.length, 1);
+  assert.equal(room.submitDrawing(drawer.id, []).changed, true);
+  assert.equal(room.shapes.length, 0);
+  assert.equal(room.submitDrawing(drawer.id, [shape]).changed, true);
+  const same = room.submitDrawing(drawer.id, [shape]);
+  assert.equal(same.changed, false);
+
+  assert.throws(() => room.submitGuess(drawer.id, '答案'), /画手不能猜/);
+  assert.throws(() => room.submitGuess(guesser.id, '   '), /1–80/);
+  const wrong = room.submitGuess(guesser.id, '肯定不是');
+  assert.equal(wrong.correct, false);
+  assert.equal(wrong.message.correct, false);
+  const before = clock.value;
+  assert.throws(() => room.submitGuess(guesser.id, '另一个'), /太快/);
+  clock.value = before + 400;
+
+  const answer = drawerState.turn.word;
+  const correct = room.submitGuess(guesser.id, answer);
+  assert.equal(correct.correct, true);
+  assert.equal(room.phase, 'reveal');
+  assert.equal(room.result.answer, answer);
+  assert.equal(room.result.winnerId, guesser.id);
+  assert.ok(room.result.points[guesser.id] >= 50 && room.result.points[guesser.id] <= 100);
+  assert.equal(room.result.points[drawer.id], 25);
+  assert.equal(room.players.get(guesser.id).score, room.result.points[guesser.id]);
+  assert.equal(room.players.get(drawer.id).score, 25);
+  assert.equal(room.snapshotFor(host.id).result.answer, answer);
+  assert.equal(room.snapshotFor(guest.id).result.answer, answer);
+
+  // 公布后自动进入第二题
+  await delay(30);
+  assert.equal(room.phase, 'drawing');
+  assert.equal(room.turnIndex, 1);
+  assert.equal(room.drawerId, guesser.id);
+  const secondDrawerState = room.snapshotFor(room.drawerId);
+  assert.equal(typeof secondDrawerState.turn.word, 'string');
+
+  // 房主跳过第二题，进入结束
+  const skipped = room.hostSkip(host.id);
+  assert.equal(skipped.reason, 'skipped');
+  assert.equal(room.phase, 'reveal');
+  await delay(30);
+  assert.equal(room.phase, 'finished');
+  assert.equal(room.result.answer, room.deck[1].answer);
+  const finished = room.snapshotFor(guest.id);
+  assert.equal(finished.room.phase, 'finished');
+  assert.equal(finished.turn, null);
+  assert.ok(Array.isArray(finished.messages));
+  assert.equal(finished.messages.some(message => message.kind === 'answer'), true);
+  room.destroy();
+});
+
+test('房间：进行中掉线保留座位，新玩家不能中途加入', () => {
+  const room = new Room('ROOM02', {revealDelayMs: 15});
+  const host = room.join({name: '甲'}).player;
+  const guest = room.join({name: '乙'}).player;
+  room.start(host.id);
+  const result = room.disconnect(guest.id);
+  assert.equal(result.removed, false);
+  assert.equal(room.players.has(guest.id), true);
+  assert.equal(room.players.get(guest.id).connected, false);
+  assert.throws(() => room.join({name: '丙'}), /进行中/);
+  const back = room.join({name: '乙', token: guest.token});
+  assert.equal(back.reconnected, true);
+  assert.equal(back.player.connected, true);
+  assert.equal(back.player.id, guest.id);
+  room.destroy();
+});
+
+function connectClient(url) {
+  const ws = new WebSocket(url);
+  const messages = [];
+  const waiters = [];
+  const client = {
+    ws,
+    messages,
+    send(msg) {
+      ws.send(JSON.stringify(msg));
+    },
+    waitFor(type, predicate = () => true, timeoutMs = 2000) {
+      const match = () => messages.findIndex(msg => msg.type === type && predicate(msg));
+      const index = match();
+      if (index >= 0) return Promise.resolve(messages.splice(index, 1)[0]);
+      return new Promise((resolve, reject) => {
+        const waiter = {type, predicate, resolve, reject};
+        waiters.push(waiter);
+        const timer = setTimeout(() => {
+          const idx = waiters.indexOf(waiter);
+          if (idx >= 0) waiters.splice(idx, 1);
+          reject(new Error(`等待 ${type} 超时；已收到：${messages.map(m => m.type).join(',')}`));
+        }, timeoutMs);
+        waiter.timer = timer;
+      });
+    },
+    close() {
+      return new Promise(resolve => {
+        if (ws.readyState === WebSocket.CLOSED) return resolve();
+        ws.once('close', resolve);
+        ws.close();
+      });
+    }
+  };
+  ws.on('message', data => {
+    const msg = JSON.parse(data.toString());
+    const waiterIndex = waiters.findIndex(waiter => waiter.type === msg.type && waiter.predicate(msg));
+    if (waiterIndex >= 0) {
+      const [waiter] = waiters.splice(waiterIndex, 1);
+      clearTimeout(waiter.timer);
+      waiter.resolve(msg);
+      return;
+    }
+    messages.push(msg);
+  });
+  client.opened = new Promise((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.once('error', reject);
+  });
+  return client;
+}
+
+test('服务器：WebSocket 建房、双人游戏、绘图广播与猜词', async t => {
+  const app = createMultiplayerServer({revealDelayMs: 20, logger: {error() {}, warn() {}, log() {}}});
+  const address = await app.listen(0, '127.0.0.1');
+  const port = address.port;
+  t.after(async () => {
+    await app.close();
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const health = await (await fetch(`${base}/api/health`)).json();
+  assert.equal(health.ok, true);
+  const config = await (await fetch(`${base}/api/config`)).json();
+  assert.ok(config.categories.some(category => category.name === '成语'));
+  const page = await fetch(`${base}/`);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /你画我猜/);
+
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+  const host = connectClient(wsUrl);
+  const guest = connectClient(wsUrl);
+  await Promise.all([host.opened, guest.opened]);
+
+  host.send({type: 'join', reqId: 1, name: '房主', kind: 'human'});
+  const hostWelcome = await host.waitFor('welcome');
+  assert.equal(hostWelcome.state.you.isHost, true);
+  const code = hostWelcome.state.room.code;
+  assert.match(code, /^[A-Z2-9]{6}$/);
+
+  guest.send({type: 'join', reqId: 2, roomCode: code, name: '朋友', kind: 'agent'});
+  const guestWelcome = await guest.waitFor('welcome');
+  assert.equal(guestWelcome.state.you.isHost, false);
+  assert.equal(guestWelcome.state.you.kind, 'agent');
+  const hostLobby = await host.waitFor('state', state => state.players.length === 2);
+  assert.equal(hostLobby.room.phase, 'lobby');
+
+  host.send({type: 'update_settings', reqId: 3, settings: {category: '动物', level: 'easy', rounds: 1, turnSeconds: 60}});
+  const ackSettings = await host.waitFor('ack', msg => msg.reqId === 3);
+  assert.equal(ackSettings.settings.turnSeconds, 60);
+
+  host.send({type: 'start_game', reqId: 4});
+  await host.waitFor('ack', msg => msg.reqId === 4);
+  const hostState = await host.waitFor('state', state => state.room.phase === 'drawing');
+  const guestState = await guest.waitFor('state', state => state.room.phase === 'drawing');
+
+  const hostIsDrawer = hostState.turn.drawerId === hostState.you.id;
+  assert.notEqual(hostIsDrawer, guestState.turn.drawerId === guestState.you.id);
+  const drawerClient = hostIsDrawer ? host : guest;
+  const guesserClient = hostIsDrawer ? guest : host;
+  const drawerState = hostIsDrawer ? hostState : guestState;
+  const guesserState = hostIsDrawer ? guestState : hostState;
+  assert.equal(typeof drawerState.turn.word, 'string');
+  assert.equal(guesserState.turn.word, undefined);
+  assert.equal(JSON.stringify(guesserState).includes(drawerState.turn.word), false);
+
+  const shapes = [
+    {type: 'ellipse', x: 500, y: 300, rx: 120, ry: 90, color: '#202633', fill: '#ffd54a', width: 6},
+    {type: 'line', points: [[300, 500], [700, 500]], color: '#202633', width: 8}
+  ];
+  drawerClient.send({type: 'submit_drawing', reqId: 5, shapes});
+  const drawingHost = await host.waitFor('drawing');
+  const drawingGuest = await guest.waitFor('drawing');
+  assert.ok(drawingHost.revision > drawingGuest.revision - 2);
+  assert.equal(drawingGuest.revision, drawingHost.revision);
+  assert.equal(drawingGuest.shapes.length, 2);
+  await drawerClient.waitFor('ack', msg => msg.reqId === 5);
+
+  guesserClient.send({type: 'submit_guess', reqId: 6, text: '一个错误答案'});
+  const wrongAck = await guesserClient.waitFor('ack', msg => msg.reqId === 6);
+  assert.equal(wrongAck.correct, false);
+  const guessBroadcast = await host.waitFor('guess', msg => msg.correct === false);
+  assert.equal(guessBroadcast.text, '一个错误答案');
+  await guest.waitFor('guess', msg => msg.correct === false);
+  await delay(350);
+
+  guesserClient.send({type: 'submit_guess', reqId: 7, text: drawerState.turn.word});
+  const correctAck = await guesserClient.waitFor('ack', msg => msg.reqId === 7);
+  assert.equal(correctAck.correct, true);
+  assert.ok(correctAck.points[guesserState.you.id] >= 50);
+  const revealHost = await host.waitFor('state', state => state.room.phase === 'reveal');
+  const revealGuest = await guest.waitFor('state', state => state.room.phase === 'reveal');
+  assert.equal(revealHost.result.answer, drawerState.turn.word);
+  assert.equal(revealGuest.result.answer, drawerState.turn.word);
+  assert.equal(revealHost.players.find(player => player.id === guesserState.you.id).score, correctAck.points[guesserState.you.id]);
+
+  // 等一下让房间进入第二题，然后确认原来画手现在成为猜手
+  const nextState = await host.waitFor('state', state => state.room.phase === 'drawing' && state.room.turnIndex === 1);
+  assert.equal(nextState.turn.drawerId, guesserState.you.id);
+
+  // 非房主不能开始新一局
+  guest.send({type: 'start_game', reqId: 8});
+  const error = await guest.waitFor('error', msg => msg.reqId === 8);
+  assert.equal(error.code, 'NOT_HOST');
+
+  await Promise.all([host.close(), guest.close()]);
+});
+
+test('服务器：Host 与 Origin 白名单', async t => {
+  const app = createMultiplayerServer({
+    publicOrigin: 'https://draw.example.com',
+    revealDelayMs: 20,
+    logger: {error() {}, warn() {}, log() {}}
+  });
+  const address = await app.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+  const base = `http://127.0.0.1:${address.port}`;
+  const status = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: address.port,
+      path: '/api/health',
+      method: 'GET',
+      headers: {Host: 'evil.example.com'}
+    }, res => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(status, 403);
+  assert.equal((await fetch(`${base}/api/health`)).status, 200);
+  // 直接连 origin 时 Host 是公网域名，但 TCP 仍可连接；这里只验证 Host 判断会放行配置的域名
+  const allowed = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws`, {
+      headers: {Host: 'draw.example.com', Origin: 'https://draw.example.com'}
+    });
+    ws.once('open', () => {
+      ws.close();
+      resolve(true);
+    });
+    ws.once('unexpected-response', (_req, res) => resolve(res.statusCode));
+    ws.once('error', reject);
+  });
+  assert.equal(allowed, true);
+
+  const rejected = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws`, {
+      headers: {Host: 'draw.example.com', Origin: 'https://evil.example.com'}
+    });
+    ws.once('open', () => {
+      ws.close();
+      resolve(false);
+    });
+    ws.once('unexpected-response', (_req, res) => resolve(res.statusCode));
+    ws.once('error', reject);
+  });
+  assert.equal(rejected, 403);
+});
+
+test('MCP 桥接提示：隐藏词语与状态摘要', () => {
+  // 该测试在 mcp.test.mjs 中做完整桥接集成；这里只做一次快速导出检查
+  assert.equal(typeof validateSettings, 'function');
+});
