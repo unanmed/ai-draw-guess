@@ -61,6 +61,7 @@ export function createMultiplayerServer({
   revealDelayMs = Number(process.env.REVEAL_DELAY_MS ?? 4000),
   roomTtlMs = Number(process.env.ROOM_TTL_MS ?? 30 * 60 * 1000),
   prepareTimeoutMs = Number(process.env.PREPARE_TIMEOUT_MS ?? 120000),
+  banterTimeoutMs = Number(process.env.BANTER_TIMEOUT_MS ?? 45000),
   heartbeatMs = Number(process.env.HEARTBEAT_MS ?? 20000),
   staleMs = Number(process.env.STALE_MS ?? 65000),
   tlsCert = process.env.TLS_CERT || '',
@@ -248,6 +249,14 @@ export function createMultiplayerServer({
     }
   }
 
+  function broadcastBanter(room, message, banter) {
+    const payload = {type: 'banter', ...message, banter};
+    for (const socket of connections.values()) {
+      if (socket.roomCode !== room.code || socket.readyState !== 1) continue;
+      send(socket, payload);
+    }
+  }
+
   function removeRoom(room, reason = '房间已关闭。') {
     if (!room || rooms.get(room.code) !== room) return;
     rooms.delete(room.code);
@@ -294,6 +303,7 @@ export function createMultiplayerServer({
         maxPlayers: Number.isFinite(maxPlayers) ? maxPlayers : 8,
         revealDelayMs: Number.isFinite(revealDelayMs) ? revealDelayMs : 4000,
         prepareTimeoutMs: Number.isFinite(prepareTimeoutMs) ? prepareTimeoutMs : 120000,
+        banterTimeoutMs: Number.isFinite(banterTimeoutMs) ? banterTimeoutMs : 45000,
         onChange: changedRoom => broadcastState(changedRoom)
       });
       rooms.set(code, room);
@@ -394,6 +404,18 @@ export function createMultiplayerServer({
             result: result.result
           });
         }
+        return;
+      }
+      case 'send_banter': {
+        const result = room.sendBanter(playerId, msg.targetId, msg.text);
+        broadcastBanter(room, result.message, result.banter);
+        room.maybeFinishBanter();
+        send(ws, {type: 'ack', reqId, ok: true, message: result.message, banter: result.banter});
+        return;
+      }
+      case 'finish_banter': {
+        const banter = room.finishBanter(playerId);
+        send(ws, {type: 'ack', reqId, ok: true, banter});
         return;
       }
       case 'host_skip': {

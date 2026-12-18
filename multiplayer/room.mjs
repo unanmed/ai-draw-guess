@@ -86,6 +86,8 @@ export class Room {
     maxPlayers = 8,
     revealDelayMs = 4000,
     prepareTimeoutMs = 120000,
+    banterTimeoutMs = 45000,
+    banterMaxMessages = 3,
     now = () => Date.now(),
     onChange = null
   } = {}) {
@@ -93,6 +95,8 @@ export class Room {
     this.maxPlayers = Math.max(2, Math.min(MAX_PLAYERS_HARD_LIMIT, maxPlayers));
     this.revealDelayMs = revealDelayMs;
     this.prepareTimeoutMs = prepareTimeoutMs;
+    this.banterTimeoutMs = banterTimeoutMs;
+    this.banterMaxMessages = banterMaxMessages;
     this.now = now;
     this.onChange = onChange;
 
@@ -127,6 +131,12 @@ export class Room {
     this.hintTimer = null;
     this.nextTimer = null;
     this.prepareTimer = null;
+
+    this.banterStartedAt = 0;
+    this.banterEndsAt = 0;
+    this.banterCounts = new Map();
+    this.banterDone = new Set();
+    this.banterTimer = null;
   }
 
   clearTimers() {
@@ -134,7 +144,8 @@ export class Room {
     clearTimeout(this.hintTimer);
     clearTimeout(this.nextTimer);
     clearTimeout(this.prepareTimer);
-    this.turnTimer = this.hintTimer = this.nextTimer = this.prepareTimer = null;
+    clearTimeout(this.banterTimer);
+    this.turnTimer = this.hintTimer = this.nextTimer = this.prepareTimer = this.banterTimer = null;
   }
 
   touch() {
@@ -261,6 +272,7 @@ export class Room {
     }
     const noHuman = !this.hasConnectedHuman();
     this.changed();
+    if (!noHuman && this.phase === 'banter') this.maybeFinishBanter();
     return {removed: false, empty: noHuman};
   }
 
@@ -300,6 +312,10 @@ export class Room {
     this.prepareEndsAt = 0;
     this.turnStartedAt = 0;
     this.turnEndsAt = 0;
+    this.banterStartedAt = 0;
+    this.banterEndsAt = 0;
+    this.banterCounts = new Map();
+    this.banterDone = new Set();
 
     for (const player of this.players.values()) {
       player.score = 0;
@@ -330,6 +346,10 @@ export class Room {
     this.turnEndsAt = 0;
     this.revealEndsAt = 0;
     this.prepareEndsAt = this.prepareTimeoutMs > 0 ? now + this.prepareTimeoutMs : 0;
+    this.banterStartedAt = 0;
+    this.banterEndsAt = 0;
+    this.banterCounts = new Map();
+    this.banterDone = new Set();
 
     this.clearTimers();
     const drawer = this.getPlayer(this.drawerId);
@@ -420,19 +440,126 @@ export class Room {
     this.nextTimer = setTimeout(() => {
       this.nextTimer = null;
       if (this.phase !== 'reveal') return;
-      if (this.turnIndex + 1 >= this.totalTurns) {
-        this.phase = 'finished';
-        this.revealEndsAt = 0;
-        this.addMessage('system', {text: '本局结束'});
-        this.changed();
-      } else {
-        this.beginPreparing(this.turnIndex + 1);
-      }
+      this.beginBanter();
     }, this.revealDelayMs);
     this.nextTimer.unref?.();
 
     this.changed();
     return {message, result: this.result};
+  }
+
+  beginBanter() {
+    this.clearTimers();
+    const hasConnectedAgent = [...this.players.values()].some(player => player.kind === 'agent' && player.connected);
+    if (!hasConnectedAgent) {
+      this.advanceAfterBanter();
+      return;
+    }
+    const now = this.now();
+    this.phase = 'banter';
+    this.banterStartedAt = now;
+    this.banterEndsAt = this.banterTimeoutMs > 0 ? now + this.banterTimeoutMs : 0;
+    this.banterCounts = new Map();
+    this.banterDone = new Set();
+    this.addMessage('system', {text: `斗嘴模式开启：每位玩家最多 ${this.banterMaxMessages} 条公开消息`});
+    if (this.banterTimeoutMs > 0) {
+      this.banterTimer = setTimeout(() => {
+        this.banterTimer = null;
+        if (this.phase === 'banter') this.endBanter('timeout');
+      }, this.banterTimeoutMs);
+      this.banterTimer.unref?.();
+    }
+    this.changed();
+  }
+
+  advanceAfterBanter() {
+    if (this.turnIndex + 1 >= this.totalTurns) {
+      this.phase = 'finished';
+      this.revealEndsAt = 0;
+      this.banterEndsAt = 0;
+      this.addMessage('system', {text: '本局结束'});
+      this.changed();
+    } else {
+      this.beginPreparing(this.turnIndex + 1);
+    }
+  }
+
+  endBanter(reason = 'skipped') {
+    if (this.phase !== 'banter') return;
+    this.clearTimers();
+    this.banterEndsAt = 0;
+    const text = reason === 'timeout' ? '斗嘴时间结束' : reason === 'skipped' ? '房主结束了斗嘴' : '斗嘴结束';
+    this.addMessage('system', {text});
+    this.advanceAfterBanter();
+  }
+
+  banterSummary() {
+    const counts = {};
+    for (const player of this.players.values()) {
+      counts[player.id] = this.banterCounts.get(player.id) || 0;
+    }
+    return {
+      startedAt: this.banterStartedAt,
+      endsAt: this.banterEndsAt,
+      maxMessages: this.banterMaxMessages,
+      counts,
+      done: [...this.banterDone]
+    };
+  }
+
+  waitingBanterAgents() {
+    return [...this.players.values()].filter(player =>
+      player.kind === 'agent' && player.connected && !this.banterDone.has(player.id)
+    );
+  }
+
+  sendBanter(playerId, targetId, rawText) {
+    const player = this.getPlayer(playerId);
+    if (this.phase !== 'banter') throw fail('BAD_PHASE', '当前不在斗嘴阶段。');
+    if (this.banterDone.has(playerId)) throw fail('BANTER_DONE', '你已经结束了本轮斗嘴。');
+    const target = this.players.get(targetId);
+    if (!target) throw fail('BAD_TARGET', '斗嘴对象不存在。');
+    if (target.id === playerId) throw fail('BAD_TARGET', '不能对自己发斗嘴消息。');
+    const used = this.banterCounts.get(playerId) || 0;
+    if (used >= this.banterMaxMessages) {
+      throw fail('BANTER_LIMIT', `每轮斗嘴最多发 ${this.banterMaxMessages} 条消息。`);
+    }
+    const text = String(rawText ?? '').replace(/\s+/g, ' ').trim();
+    if (!text || Array.from(text).length > 160) {
+      throw fail('BAD_BANTER', '斗嘴消息需要 1–160 个字符。');
+    }
+    const next = used + 1;
+    this.banterCounts.set(playerId, next);
+    if (next >= this.banterMaxMessages) this.banterDone.add(playerId);
+    const message = this.addMessage('banter', {
+      fromId: player.id,
+      fromName: player.name,
+      targetId: target.id,
+      targetName: target.name,
+      text
+    });
+    this.touch();
+    return {message, banter: this.banterSummary()};
+  }
+
+  finishBanter(playerId) {
+    const player = this.getPlayer(playerId);
+    if (this.phase !== 'banter') throw fail('BAD_PHASE', '当前不在斗嘴阶段。');
+    if (player.kind !== 'agent') throw fail('ONLY_AGENT', '只有 Agent 可以提前结束自己的斗嘴。');
+    if (!this.banterDone.has(playerId)) this.banterDone.add(playerId);
+    const waiting = this.waitingBanterAgents();
+    if (waiting.length === 0) {
+      const summary = this.banterSummary();
+      this.endBanter('all_done');
+      return summary;
+    }
+    this.changed();
+    return this.banterSummary();
+  }
+
+  maybeFinishBanter() {
+    if (this.phase !== 'banter') return;
+    if (this.waitingBanterAgents().length === 0) this.endBanter('all_done');
   }
 
   submitDrawing(playerId, inputShapes) {
@@ -506,6 +633,10 @@ export class Room {
 
   hostSkip(actorId) {
     this.requireHost(actorId);
+    if (this.phase === 'banter') {
+      this.endBanter('skipped');
+      return {reason: 'banter_skipped'};
+    }
     if (this.phase !== 'drawing' && this.phase !== 'preparing') {
       throw fail('BAD_PHASE', '当前没有可跳过的回合。');
     }
@@ -515,7 +646,7 @@ export class Room {
 
   snapshotFor(playerId) {
     const me = this.getPlayer(playerId);
-    const activeTurn = this.phase === 'preparing' || this.phase === 'drawing' || this.phase === 'reveal';
+    const activeTurn = this.phase === 'preparing' || this.phase === 'drawing' || this.phase === 'reveal' || this.phase === 'banter';
     const isDrawer = this.phase === 'drawing' && this.drawerId === playerId;
     const drawer = this.drawerId ? this.players.get(this.drawerId) : null;
     const len = this.word ? Array.from(this.word.answer).length : 0;
@@ -523,7 +654,9 @@ export class Room {
       ? this.turnEndsAt
       : this.phase === 'reveal'
         ? this.revealEndsAt
-        : null;
+        : this.phase === 'banter' && this.banterEndsAt > 0
+          ? this.banterEndsAt
+          : null;
 
     return {
       serverNow: this.now(),
@@ -564,16 +697,17 @@ export class Room {
         ...(isDrawer ? {word: this.word?.answer} : {}),
         hint: this.hint ? {...this.hint} : null,
         startedAt: this.phase === 'preparing' ? null : this.turnStartedAt,
-        endsAt: this.phase === 'preparing' ? null : this.turnEndsAt
+        endsAt: this.phase === 'preparing' || this.phase === 'banter' ? null : this.turnEndsAt
       } : null,
       drawing: {
         drawerId: this.drawerId,
         revision: this.revision,
         shapes: this.shapes
       },
-      result: (this.phase === 'reveal' || this.phase === 'finished') && this.result
+      result: (this.phase === 'reveal' || this.phase === 'banter' || this.phase === 'finished') && this.result
         ? {...this.result}
         : null,
+      banter: this.phase === 'banter' ? this.banterSummary() : null,
       messages: this.messages.map(message => ({...message}))
     };
   }

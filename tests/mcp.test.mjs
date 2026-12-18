@@ -172,6 +172,26 @@ test('MCP 桥接：加入房间、事件轮询、看图与作为画手/猜手行
   assert.equal(turnEnd.reason, 'guessed');
   assert.equal(turnEnd.answer, bridge.state.result.answer);
   await host.waitFor('state', state => state.room.phase === 'reveal');
+
+  // 斗嘴阶段：收到 banter_start，给人类发公开消息，结束后进入下一题准备
+  const banterEvents = await waitBridgeEvent(bridge, event => event.type === 'banter_start');
+  const banterStart = banterEvents.find(event => event.type === 'banter_start');
+  assert.equal(banterStart.answer, turnEnd.answer);
+  assert.equal(banterStart.maxMessages, 3);
+  const humanPlayer = bridge.state.players.find(player => player.kind === 'human');
+  assert.ok(humanPlayer);
+  const banterAck = await bridge.request({type: 'send_banter', targetId: humanPlayer.id, text: '测试阴阳怪气'});
+  assert.equal(banterAck.message.fromId, bridge.state.you.id);
+  assert.equal(banterAck.message.targetId, humanPlayer.id);
+  assert.equal(banterAck.message.text, '测试阴阳怪气');
+  assert.equal(banterAck.banter.counts[bridge.state.you.id], 1);
+  const hostBanter = await host.waitFor('banter', msg => msg.text === '测试阴阳怪气');
+  assert.equal(hostBanter.targetId, humanPlayer.id);
+  await waitBridgeEvent(bridge, event => event.type === 'banter_message' && event.text === '测试阴阳怪气');
+  await bridge.request({type: 'finish_banter'});
+  await waitBridgeEvent(bridge, event => event.type === 'banter_end');
+  const nextPrepareState = await host.waitFor('state', state => state.room.phase === 'preparing' && state.room.turnIndex === 1);
+  assert.equal(nextPrepareState.room.turnIndex, 1);
 });
 
 test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events', async t => {
@@ -214,7 +234,7 @@ test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events
   await client.connect(transport);
   const tools = await client.listTools();
   const names = tools.tools.map(tool => tool.name).sort();
-  assert.deepEqual(names, ['get_canvas', 'get_state', 'mark_ready', 'submit_drawing', 'submit_guess', 'wait_for_events']);
+  assert.deepEqual(names, ['finish_banter', 'get_canvas', 'get_state', 'mark_ready', 'send_banter', 'submit_drawing', 'submit_guess', 'wait_for_events']);
 
   const stateResult = await client.callTool({name: 'get_state', arguments: {}});
   assert.equal(stateResult.isError ?? false, false);
@@ -245,6 +265,10 @@ test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events
   const earlyReady = await client.callTool({name: 'mark_ready', arguments: {}});
   assert.equal(earlyReady.isError, true);
   assert.match(earlyReady.content[0].text, /准备阶段|画手/);
+
+  const earlyBanter = await client.callTool({name: 'send_banter', arguments: {targetId: 'someone', text: '还不该出现'}});
+  assert.equal(earlyBanter.isError, true);
+  assert.match(earlyBanter.content[0].text, /斗嘴阶段/);
 
   // 合法形状应通过输入 schema 校验，再被服务器以“当前不在作画阶段”拒绝
   const validShapeButWrongPhase = await client.callTool({

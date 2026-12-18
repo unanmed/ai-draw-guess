@@ -242,6 +242,90 @@ test('房间：准备阶段超时会跳过本题，房主也可在准备阶段�
   skipRoom.destroy();
 });
 
+test('房间：斗嘴阶段公开消息、单一目标、3 条配额与完成/跳过/超时结束', async () => {
+  const room = new Room('BAN01', {revealDelayMs: 10, banterTimeoutMs: 1000});
+  const host = room.join({name: '甲', kind: 'human'}).player;
+  const agent = room.join({name: 'Agent', kind: 'agent'}).player;
+  room.start(host.id);
+  room.markReady(room.drawerId);
+  room.hostSkip(host.id);
+  assert.equal(room.phase, 'reveal');
+  await delay(25);
+  assert.equal(room.phase, 'banter');
+  assert.equal(room.result.answer, room.word.answer);
+  assert.equal(room.banterMaxMessages, 3);
+
+  const agentState = room.snapshotFor(agent.id);
+  assert.equal(agentState.result.answer, room.word.answer);
+  assert.equal(agentState.banter.maxMessages, 3);
+  assert.equal(agentState.banter.counts[agent.id], 0);
+  assert.throws(() => room.sendBanter(agent.id, agent.id, '自言自语'), /不能对自己/);
+  assert.throws(() => room.sendBanter(agent.id, 'nobody', '喂'), /不存在/);
+  assert.throws(() => room.sendBanter(agent.id, host.id, '   '), /1–160/);
+  assert.throws(() => room.sendBanter(agent.id, host.id, '啊'.repeat(161)), /1–160/);
+
+  const first = room.sendBanter(agent.id, host.id, '  你这画得 很有勇气  ');
+  assert.equal(first.message.kind, 'banter');
+  assert.equal(first.message.fromId, agent.id);
+  assert.equal(first.message.fromName, 'Agent');
+  assert.equal(first.message.targetId, host.id);
+  assert.equal(first.message.targetName, '甲');
+  assert.equal(first.message.text, '你这画得 很有勇气');
+  assert.equal(first.banter.counts[agent.id], 1);
+
+  // 人类也可以向 Agent 发公开斗嘴消息
+  const humanMessage = room.sendBanter(host.id, agent.id, '你猜得也很抽象');
+  assert.equal(humanMessage.message.fromName, '甲');
+  assert.equal(humanMessage.message.targetName, 'Agent');
+  assert.equal(room.snapshotFor(host.id).messages.some(message => message.text === '你这画得 很有勇气'), true);
+
+  room.sendBanter(agent.id, host.id, '第二句');
+  const third = room.sendBanter(agent.id, host.id, '第三句');
+  assert.equal(third.banter.counts[agent.id], 3);
+  assert.ok(third.banter.done.includes(agent.id));
+  assert.throws(() => room.sendBanter(agent.id, host.id, '第四句'), /结束|最多/);
+  room.maybeFinishBanter();
+  assert.equal(room.phase, 'preparing');
+  assert.equal(room.turnIndex, 1);
+  room.destroy();
+
+  const finishRoom = new Room('BAN02', {revealDelayMs: 10, banterTimeoutMs: 1000});
+  const h2 = finishRoom.join({name: '房主', kind: 'human'}).player;
+  const a2 = finishRoom.join({name: 'Agent', kind: 'agent'}).player;
+  finishRoom.start(h2.id);
+  finishRoom.markReady(finishRoom.drawerId);
+  finishRoom.hostSkip(h2.id);
+  await delay(25);
+  assert.equal(finishRoom.phase, 'banter');
+  finishRoom.finishBanter(a2.id);
+  assert.equal(finishRoom.phase, 'preparing');
+  finishRoom.destroy();
+
+  const skipRoom = new Room('BAN03', {revealDelayMs: 10, banterTimeoutMs: 1000});
+  const h3 = skipRoom.join({name: '房主', kind: 'human'}).player;
+  skipRoom.join({name: 'Agent', kind: 'agent'});
+  skipRoom.start(h3.id);
+  skipRoom.markReady(skipRoom.drawerId);
+  skipRoom.hostSkip(h3.id);
+  await delay(25);
+  assert.equal(skipRoom.phase, 'banter');
+  assert.equal(skipRoom.hostSkip(h3.id).reason, 'banter_skipped');
+  assert.equal(skipRoom.phase, 'preparing');
+  skipRoom.destroy();
+
+  const timeoutRoom = new Room('BAN04', {revealDelayMs: 10, banterTimeoutMs: 25});
+  const h4 = timeoutRoom.join({name: '房主', kind: 'human'}).player;
+  timeoutRoom.join({name: 'Agent', kind: 'agent'});
+  timeoutRoom.start(h4.id);
+  timeoutRoom.markReady(timeoutRoom.drawerId);
+  timeoutRoom.hostSkip(h4.id);
+  await delay(20);
+  assert.equal(timeoutRoom.phase, 'banter');
+  await delay(40);
+  assert.equal(timeoutRoom.phase, 'preparing');
+  timeoutRoom.destroy();
+});
+
 test('房间：进行中掉线保留座位，新玩家不能中途加入', () => {
   const room = new Room('ROOM02', {revealDelayMs: 15});
   const host = room.join({name: '甲'}).player;
@@ -404,7 +488,27 @@ test('服务器：WebSocket 建房、双人游戏、绘图广播与猜词', asyn
   assert.equal(revealGuest.result.answer, drawerState.turn.word);
   assert.equal(revealHost.players.find(player => player.id === guesserState.you.id).score, correctAck.points[guesserState.you.id]);
 
-  // 等一下让房间进入第二题的准备阶段，原画手成为新画手；确认新画手准备后才开始
+  // 公布后进入斗嘴阶段；Agent 给人类发一条公开斗嘴消息，然后结束自己的斗嘴
+  const banterHost = await host.waitFor('state', state => state.room.phase === 'banter');
+  const banterGuest = await guest.waitFor('state', state => state.room.phase === 'banter');
+  assert.equal(banterHost.result.answer, drawerState.turn.word);
+  assert.equal(banterGuest.banter.maxMessages, 3);
+  guest.send({type: 'send_banter', reqId: 50, targetId: hostState.you.id, text: '这波画得很有想法'});
+  const banterAck = await guest.waitFor('ack', msg => msg.reqId === 50);
+  assert.equal(banterAck.ok, true);
+  assert.equal(banterAck.message.fromId, guestState.you.id);
+  assert.equal(banterAck.message.targetId, hostState.you.id);
+  assert.equal(banterAck.message.text, '这波画得很有想法');
+  assert.equal(banterAck.banter.counts[guestState.you.id], 1);
+  const banterEventHost = await host.waitFor('banter', msg => msg.id === banterAck.message.id);
+  assert.equal(banterEventHost.text, '这波画得很有想法');
+  assert.equal(banterEventHost.targetName, hostState.you.name);
+  await guest.waitFor('banter', msg => msg.id === banterAck.message.id);
+  guest.send({type: 'finish_banter', reqId: 51});
+  const finishAck = await guest.waitFor('ack', msg => msg.reqId === 51);
+  assert.equal(finishAck.ok, true);
+
+  // 等待房间进入第二题的准备阶段，原画手成为新画手；确认新画手准备后才开始
   const nextPrepare = await host.waitFor('state', state => state.room.phase === 'preparing' && state.room.turnIndex === 1);
   assert.equal(nextPrepare.turn.drawerId, guesserState.you.id);
   assert.equal(nextPrepare.turn.word, undefined);

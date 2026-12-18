@@ -305,10 +305,18 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .msg.hint { background: #fff3cd; color: #7a5200; }
 .msg.answer { background: #e3f5ea; color: #155b3a; font-weight: 700; }
 .msg.guess.correct { background: #dff3e6; color: #155b3a; }
+.msg.banter { background: #f3e8ff; color: #3f2763; border-left: 3px solid #a87bdb; }
 .msg .msg-name { font-weight: 750; }
 .guess-form { display: flex; gap: 8px; }
 .guess-form input { flex: 1; min-width: 0; }
 .guess-form button { padding: 9px 16px; }
+.banter-form {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 7px;
+}
+.banter-form select { grid-column: 1 / -1; padding: 8px 10px; }
+.banter-form input { min-width: 0; }
 #guessHint { margin: 8px 0 0; }
 
 @media (max-width: 920px) {

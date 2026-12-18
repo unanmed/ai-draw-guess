@@ -45,6 +45,10 @@ const els = {
   guessForm: $('guessForm'),
   guessInput: $('guessInput'),
   guessButton: $('guessButton'),
+  banterForm: $('banterForm'),
+  banterTarget: $('banterTarget'),
+  banterInput: $('banterInput'),
+  banterButton: $('banterButton'),
   guessHint: $('guessHint')
 };
 
@@ -301,6 +305,9 @@ function handleMessage(msg) {
     case 'guess':
       handleGuessEvent(msg);
       return;
+    case 'banter':
+      handleBanterEvent(msg);
+      return;
     case 'error':
       if (msg.code === 'ROOM_CLOSED') {
         failToJoin(msg.message || '房间已关闭。');
@@ -355,6 +362,7 @@ function applyState(rawState, {forceSync = false} = {}) {
     els.guessInput.value = '';
     els.guessHint.textContent = '';
   }
+  if (state.room.phase !== 'banter') els.banterInput.value = '';
   render();
 }
 
@@ -378,6 +386,19 @@ function handleGuessEvent(msg) {
     if (state.messages.length > 100) state.messages.shift();
   }
   renderMessages();
+}
+
+function handleBanterEvent(msg) {
+  if (!state) return;
+  const {type, banter, ...message} = msg;
+  if (!Array.isArray(state.messages)) state.messages = [];
+  if (!state.messages.some(item => item.id === message.id)) {
+    state.messages.push(message);
+    if (state.messages.length > 100) state.messages.shift();
+  }
+  if (banter) state.banter = banter;
+  renderMessages();
+  renderGuessUI();
 }
 
 function canDraw() {
@@ -429,6 +450,11 @@ function renderBanner() {
       });
       html = `<strong>${esc(turn.drawerName)} 正在作画</strong><span class="meta">${esc(turn.category)} · ${turn.length} 字</span><span class="pattern">${chars.join(' ')}</span><span id="timerText" class="timer"></span>`;
     }
+  } else if (phase === 'banter') {
+    const result = state.result;
+    const maxMessages = state.banter?.maxMessages ?? 3;
+    const who = result?.winnerName ? ` · ${esc(result.winnerName)} 猜中` : '';
+    html = `<strong>斗嘴模式</strong><span class="meta">答案：${esc(result?.answer)}${who} · 每位玩家最多 ${maxMessages} 条公开消息</span><span id="timerText" class="timer"></span>`;
   } else if (phase === 'reveal') {
     const result = state.result;
     const winnerPoints = result?.winnerId != null ? result.points?.[result.winnerId] : null;
@@ -471,6 +497,9 @@ function renderMessages() {
     if (message.kind === 'answer') return `<div class="msg answer">${esc(message.text)}</div>`;
     if (message.kind === 'guess') {
       return `<div class="msg guess${message.correct ? ' correct' : ''}"><span class="msg-name">${esc(message.name)}</span>：${esc(message.text)} ${message.correct ? '✅' : '❌'}</div>`;
+    }
+    if (message.kind === 'banter') {
+      return `<div class="msg banter"><span class="msg-name">${esc(message.fromName)}</span> → <span class="msg-name">${esc(message.targetName)}</span>：${esc(message.text)}</div>`;
     }
     return `<div class="msg">${esc(message.text || '')}</div>`;
   }).join('');
@@ -550,8 +579,9 @@ function renderLobbyAndFinished() {
   const showLobby = phase === 'lobby' || phase === 'finished';
   els.lobbyPanel.hidden = !showLobby;
   els.finishedPanel.hidden = phase !== 'finished';
-  els.hostControls.hidden = !(isHost && (phase === 'drawing' || phase === 'preparing'));
+  els.hostControls.hidden = !(isHost && (phase === 'drawing' || phase === 'preparing' || phase === 'banter'));
   els.readyControls.hidden = !(phase === 'preparing' && state.turn?.drawerId === state.you.id);
+  els.skipButton.textContent = phase === 'banter' ? '结束斗嘴' : '跳过本轮';
 
   if (showLobby) {
     els.lobbyTitle.textContent = phase === 'finished' ? '准备下一局' : '房间大厅';
@@ -610,8 +640,37 @@ function renderGuessUI() {
   const phase = state.room.phase;
   const isDrawer = phase === 'drawing' && state.turn?.drawerId === state.you.id;
   const canGuess = phase === 'drawing' && !isDrawer;
+  els.guessForm.hidden = phase === 'banter';
+  els.banterForm.hidden = phase !== 'banter';
   els.guessInput.disabled = !canGuess;
   els.guessButton.disabled = !canGuess;
+
+  if (phase === 'banter') {
+    const youId = state.you.id;
+    const previousTarget = els.banterTarget.value;
+    const targets = state.players.filter(player => player.id !== youId);
+    els.banterTarget.innerHTML = targets.map(player =>
+      `<option value="${esc(player.id)}">${esc(player.name)}${player.kind === 'agent' ? ' (Agent)' : ''}${player.isHost ? ' · 房主' : ''}</option>`
+    ).join('');
+    if (targets.some(player => player.id === previousTarget)) els.banterTarget.value = previousTarget;
+    else if (targets[0]) els.banterTarget.value = targets[0].id;
+    const sent = state.banter?.counts?.[youId] ?? 0;
+    const maxMessages = state.banter?.maxMessages ?? 3;
+    const done = (state.banter?.done || []).includes(youId);
+    const canSend = targets.length > 0 && !done && sent < maxMessages;
+    els.banterTarget.disabled = !canSend;
+    els.banterInput.disabled = !canSend;
+    els.banterButton.disabled = !canSend;
+    els.banterInput.placeholder = done
+      ? '你已结束本轮斗嘴'
+      : sent >= maxMessages
+        ? `你已发满 ${maxMessages} 条`
+        : '阴阳怪气一下（公开）';
+    els.guessHint.textContent = `斗嘴模式：所有消息公开，你已发 ${sent}/${maxMessages} 条${done ? '（已结束）' : ''}。`;
+    els.guessInput.placeholder = '斗嘴模式进行中…';
+    return;
+  }
+
   if (phase === 'preparing') {
     els.guessInput.placeholder = '等待画手准备…';
     els.guessHint.textContent = state.turn?.drawerId === state.you.id
@@ -757,6 +816,10 @@ function resetRoomUi() {
   els.guessInput.value = '';
   els.guessInput.disabled = true;
   els.guessButton.disabled = true;
+  els.banterForm.hidden = true;
+  els.banterInput.value = '';
+  els.banterInput.disabled = true;
+  els.banterButton.disabled = true;
   els.toast.hidden = true;
 }
 
@@ -860,8 +923,18 @@ function bindEvents() {
   });
 
   els.skipButton.addEventListener('click', () => {
-    if (!confirm('跳过本轮并公布答案？')) return;
+    const banter = state?.room.phase === 'banter';
+    if (!confirm(banter ? '结束斗嘴，进入下一题？' : '跳过本轮并公布答案？')) return;
     send({type: 'host_skip'});
+  });
+
+  els.banterForm.addEventListener('submit', event => {
+    event.preventDefault();
+    if (!state || state.room.phase !== 'banter') return;
+    const targetId = els.banterTarget.value;
+    const text = els.banterInput.value.trim();
+    if (!targetId || !text) return;
+    if (send({type: 'send_banter', targetId, text})) els.banterInput.value = '';
   });
 
   els.guessForm.addEventListener('submit', event => {

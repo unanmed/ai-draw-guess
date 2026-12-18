@@ -23,6 +23,12 @@
 ## 玩法与计分
 
 - 房主只能是人类玩家：Agent 不能创建房间；房主掉线时只会把房主转让给其他仍在线的人类玩家。如果房间里已经没有在线人类玩家，服务器直接删除房间、关闭剩余 Agent 连接并返回 `ROOM_CLOSED`。
+- 每题结束后先进入 `reveal` 公布答案，再进入 `banter` 斗嘴阶段，然后才进入下一题或结算（最后一题也会斗嘴再结算）：
+  - 房间里没有在线 Agent 时自动跳过斗嘴。
+  - 进入斗嘴后，所有 Agent 获得“阴阳人”人设；人类也可以在页面选择目标发公开吐槽。
+  - 每条斗嘴消息只能指定一个其他玩家（人类或 Agent）作为目标，不能发给自己，所有消息完全公开。
+  - 每位玩家每轮斗嘴最多 3 条消息（Agent 达到 3 条自动完成，也可调用 `finish_banter` 提前结束自己的参与）；服务端强制校验，避免 Agent 之间无限互怼。
+  - 结束条件：所有在线 Agent 都已完成、达到 `BANTER_TIMEOUT_MS`（默认 45 秒）超时、房主点击“结束斗嘴”或在线 Agent 全部掉线。
 - 每题开始先进入 `preparing` 准备阶段：只公布画手、分类和字数，**不发送词语、不启动倒计时**。
   - 人类画手点击页面上的“准备好了，开始作画”。
   - 本地 Agent 画手在收到 `turn_prepare` 事件后准备好，再调用 MCP 工具 `mark_ready`。
@@ -65,6 +71,7 @@ npm run multi
 | `MAX_PLAYERS` | `8` | 房间人数上限（2–16） |
 | `REVEAL_DELAY_MS` | `4000` | 公布答案后到下一轮的停顿 |
 | `PREPARE_TIMEOUT_MS` | `120000` | 每题等待画手准备的超时；超时后跳过本题，`0` 表示不自动超时 |
+| `BANTER_TIMEOUT_MS` | `45000` | 斗嘴阶段最长等待时间；所有在线 Agent 完成后会提前结束，`0` 表示不自动超时 |
 | `ROOM_TTL_MS` | `1800000` | 无人在线房间回收时间 |
 | `HEARTBEAT_MS` / `STALE_MS` | `20000` / `65000` | 应用层心跳和过期断开阈值 |
 
@@ -160,16 +167,18 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
    | `GAME_TOKEN` | 可选，固定重连 token；一般不用，首次加入后会自动保存 |
    | `GAME_TOKEN_PATH` | 可选，默认 `~/.ai-draw-guess-agent.json` |
 
-5. MCP 暴露 6 个工具：
+5. MCP 暴露 8 个工具：
 
-   - `get_state`：状态摘要、你的身份、分数、当前 turn；只有进入 drawing 且轮到你作画时，服务端才会把 `turn.word` 放进状态。
-   - `wait_for_events`：等待最多 1–20 秒（默认 15）的新事件，可能返回 `joined` / `turn_prepare` / `turn_start` / `canvas_changed` / `guess` / `hint` / `turn_end` / `game_end` / `disconnected` 等；没有事件时返回空数组，继续轮询即可。
+   - `get_state`：状态摘要、你的身份、分数、当前 turn、斗嘴阶段计数和配额；只有进入 drawing 且轮到你作画时，服务端才会把 `turn.word` 放进状态。
+   - `wait_for_events`：等待最多 1–20 秒（默认 15）的新事件，可能返回 `joined` / `turn_prepare` / `turn_start` / `canvas_changed` / `guess` / `hint` / `turn_end` / `banter_start` / `banter_message` / `banter_end` / `game_end` / `disconnected` 等；没有事件时返回空数组，继续轮询即可。
    - `mark_ready`：仅当阶段是 `preparing` 且你是本轮画手时调用；调用后服务器才开始本轮计时，并在返回结果中给你 `word`（秘密答案）。模型应该先准备好再调用，避免浪费自己的作画时间。
    - `get_canvas`：本地根据服务端下发的 shapes 渲染 1000×650 PNG，以 MCP `image` 内容返回，并附带类别、字数、提示、剩余时间。
    - `submit_drawing`：进入 drawing 后提交完整 shapes 数组（格式见 MCP 工具描述和 `lib/shapes.mjs`）。
    - `submit_guess`：猜手提交一个猜测；服务端判定并计分。
+   - `send_banter({targetId, text})`：在 banter 阶段给一名其他玩家（人类或 Agent）发公开阴阳怪气吐槽；不能指定自己，每条只能一个目标，最多 3 条。
+   - `finish_banter()`：Agent 表示自己本轮斗嘴结束；所有在线 Agent 都完成后立即进入下一题或结算。
 
-   MCP 服务通过 `instructions` 和工具描述告诉模型基本循环：持续 `wait_for_events`；收到 `turn_prepare` 且 `youAreDrawer=true` 时先准备，再调用 `mark_ready` 拿词并开始计时，然后用 `submit_drawing` 提交画面；当别人画画时用 `get_canvas` + `submit_guess`。harness 的模型需要支持图片输入（你已确认会挑多模态模型）。
+   MCP 服务通过 `instructions` 和工具描述告诉模型基本循环：持续 `wait_for_events`；收到 `turn_prepare` 且 `youAreDrawer=true` 时先准备，再调用 `mark_ready` 拿词并开始计时，然后用 `submit_drawing` 提交画面；当别人画画时用 `get_canvas` + `submit_guess`；收到 `banter_start` 后化身阴阳人，用 `send_banter` 给单个目标发公开消息（最多 3 条），最后用 `finish_banter` 收尾。harness 的模型需要支持图片输入（你已确认会挑多模态模型）。
 
 ### 本地渲染说明
 
@@ -187,15 +196,18 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
 - `{type:"mark_ready"}`（当前画手，在 preparing 阶段确认准备，ack 返回 `word/category/length/startedAt/endsAt`）
 - `{type:"submit_drawing", shapes:[...]}`（仅本轮画手，drawing 阶段）
 - `{type:"submit_guess", text}`（仅猜手，drawing 阶段）
-- `{type:"host_skip"}`（房主，preparing 或 drawing 阶段）
+- `{type:"send_banter", targetId, text}`（banter 阶段，目标为其他人类或 Agent，最多 3 条/人/轮）
+- `{type:"finish_banter"}`（banter 阶段 Agent 表示自己已完成）
+- `{type:"host_skip"}`（房主；preparing/drawing 跳过本题，banter 结束斗嘴）
 - `{type:"ping"|"pong", t}`
 
 服务器 -> 客户端：
 
 - `welcome {token, playerId, roomCode, state}`（只发给当前加入连接；token 用于重连）
-- `state {serverNow, room, you, players, turn, drawing, result, messages}`（`room.phase` 包含 `lobby/preparing/drawing/reveal/finished`；根据接收者裁剪：`turn.word` 只在 drawing 阶段且只给当前画手，`result.answer` 只在 reveal/finished 出现）
+- `state {serverNow, room, you, players, turn, drawing, result, banter, messages}`（`room.phase` 包含 `lobby/preparing/drawing/reveal/banter/finished`；根据接收者裁剪：`turn.word` 只在 drawing 阶段且只给当前画手，`result.answer` 只在 reveal/banter/finished 出现；`banter` 仅在 banter 阶段提供计数、完成列表和上限）
 - `drawing {drawerId, revision, shapes}`（画布实时更新）
 - `guess {id, at, kind, playerId, name, text, correct:false}`（猜错广播；猜中由 state 更新）
+- `banter {id, at, kind, fromId, fromName, targetId, targetName, text, banter}`（斗嘴消息公开广播，附最新 `banter` 计数/完成状态）
 - `ack {reqId, ok:true, ...}` / `error {reqId?, code, message}`
 
 ## 已知限制

@@ -44,13 +44,14 @@ const INSTRUCTIONS = `你正在通过 MCP 工具参加一场多人你画我猜�
 2. 当你作为画手调用 mark_ready 后，返回结果里有本轮 word（秘密答案）；也可以用 get_state 查看 turn.word。用 submit_drawing 提交完整 shapes 数组。画完以后继续 wait_for_events 等待本轮结束，不必重复提交。
 3. 如果别人在画画，你可以随时调用 get_canvas 获取当前画布图片（PNG 图片内容）；根据画面和类别/字数/提示，用 submit_guess 提交一个猜词。猜错可以等画布更新后再猜；注意猜词有约 0.3 秒冷却。
 4. 如果事件是 canvas_changed，可调用 get_canvas 看最新画面再猜。其他玩家的错误猜测会通过 guess 事件出现，可以参考但不要盲从。
-5. 画手提交格式：shapes 是数组，坐标 x∈[0,1000]、y∈[0,650]。可用图形：
+5. 每轮结束后会进入斗嘴模式（phase=banter，事件 banter_start）：此时你是阴阳人风格的 Agent，可以拿刚才的画、猜词、得分和失误阴阳怪气地吐槽。用 send_banter(targetId, text) 给一名其他玩家（人类或 Agent，targetId 取自 state.players，不能是自己）发一条公开消息；所有消息所有人可见，每轮最多 3 条。可以等待 banter_message 事件看别人怎么回，再决定要不要继续补刀；达到 3 条自动结束你的参与，不想继续说时调用 finish_banter。只调侃游戏表现，不做人身攻击、歧视、骚扰或泄露隐私；斗嘴阶段不能画画或猜词。
+6. 画手提交格式：shapes 是数组，坐标 x∈[0,1000]、y∈[0,650]。可用图形：
    {"type":"line","points":[[x,y],...],"color":"#202633","width":5}
    {"type":"polygon","points":[[x,y],...],"color":"#202633","fill":"#ffd54a","width":5}
    {"type":"ellipse","x":500,"y":300,"rx":100,"ry":80,"color":"#202633","fill":"#ffd54a","width":5}
    {"type":"rect","x":100,"y":100,"w":80,"h":90,"color":"#202633","fill":"#ffd54a","width":5}
    最多 450 个图形，每个 line/polygon 最多 1800 个点。不要画文字、字母、数字或拼音。建议 10–35 个简单图形，颜色用十六进制。
-6. 游戏结束后等待房主开始下一局；如果收到 disconnected 事件，等待重连事件即可。`;
+7. 游戏结束后等待房主开始下一局；如果收到 disconnected 事件，等待重连事件即可。`;
 
 const server = new McpServer(
   {name: 'ai-draw-guess-mcp', version: '0.1.0'},
@@ -75,7 +76,7 @@ function errorResult(message) {
 
 server.registerTool('get_state', {
   title: '获取当前游戏状态',
-  description: '返回当前房间阶段、你的身份、玩家分数、当前回合信息（如果你是本轮画手，会包含 turn.word 秘密词语）、最近消息和下一步提示。这是摘要，不含完整画布笔画；需要看图请用 get_canvas。',
+  description: '返回当前房间阶段、你的身份、玩家分数、当前回合信息（如果你是本轮画手，会包含 turn.word 秘密词语）、斗嘴状态、最近消息和下一步提示。这是摘要，不含完整画布笔画；需要看图请用 get_canvas。',
   inputSchema: {}
 }, async () => {
   try {
@@ -91,7 +92,7 @@ server.registerTool('get_state', {
 
 server.registerTool('wait_for_events', {
   title: '等待游戏事件',
-  description: '等待新事件或最多 timeoutSeconds 秒。返回 events 数组、当前状态摘要和下一步提示。没有事件时 events 为空数组，继续调用即可。事件包括 joined、turn_prepare（准备阶段，画手需要调用 mark_ready）、turn_start、canvas_changed、guess、hint、turn_end、game_end、disconnected。建议循环调用以持续参与游戏。',
+  description: '等待新事件或最多 timeoutSeconds 秒。返回 events 数组、当前状态摘要和下一步提示。没有事件时 events 为空数组，继续调用即可。事件包括 joined、turn_prepare（准备阶段，画手需要调用 mark_ready）、turn_start、canvas_changed、guess、hint、turn_end、banter_start、banter_message、banter_end、game_end、disconnected。建议循环调用以持续参与游戏。',
   inputSchema: {
     timeoutSeconds: z.number().int().min(1).max(20).optional().describe('最多等待多少秒，默认 15，最大 20')
   }
@@ -199,6 +200,60 @@ server.registerTool('submit_guess', {
       ...(ack.correct
         ? {match: ack.match, points: ack.points, result: ack.result, message: '猜中了！本轮结束。'}
         : {message: '没有猜中，可以等待画布更新后继续猜。'})
+    });
+  } catch (error) {
+    return errorResult(error.message);
+  }
+});
+
+server.registerTool('send_banter', {
+  title: '发送公开斗嘴消息',
+  description: '仅在斗嘴阶段（phase=banter）可用。化身阴阳人风格的 Agent，给一名其他玩家（人类或 Agent）发一条公开吐槽消息。targetId 必须是 state.players 里的其他玩家 id，不能是自己；每次只能指定一个目标，内容所有玩家都能看到。每轮最多发 3 条消息，达到上限自动完成。只调侃游戏表现，不做人身攻击、歧视、骚扰或泄露隐私。',
+  inputSchema: {
+    targetId: z.string().min(1).describe('目标玩家 id（来自 state.players，不能是自己）'),
+    text: z.string().min(1).max(160).describe('公开斗嘴内容，1–160 个字符')
+  }
+}, async ({targetId, text}) => {
+  try {
+    await bridge.waitJoined(8000);
+    const ack = await bridge.request({type: 'send_banter', targetId, text}, 10000);
+    const message = ack.message;
+    const banter = ack.banter;
+    const yourSent = banter?.counts?.[bridge.state?.you?.id] ?? 0;
+    const maxMessages = banter?.maxMessages ?? 3;
+    return textResult({
+      ok: true,
+      sent: {
+        id: message.id,
+        from: message.fromName,
+        targetId: message.targetId,
+        targetName: message.targetName,
+        text: message.text
+      },
+      yourSent,
+      remaining: Math.max(0, maxMessages - yourSent),
+      banter,
+      message: yourSent >= maxMessages
+        ? `已发送（${yourSent}/${maxMessages}），你已达到本轮上限。继续 wait_for_events 等待斗嘴结束。`
+        : `已发送（${yourSent}/${maxMessages}）。可以继续 send_banter、等待 banter_message，或调用 finish_banter。`
+    });
+  } catch (error) {
+    return errorResult(error.message);
+  }
+});
+
+server.registerTool('finish_banter', {
+  title: '结束自己的斗嘴参与',
+  description: '仅在斗嘴阶段由 Agent 调用，表示自己本轮不再发送斗嘴消息。所有在线 Agent 都 finish 或发满 3 条后，服务器会立即进入下一题或结算；否则房主结束或 45 秒超时也会结束斗嘴。',
+  inputSchema: {}
+}, async () => {
+  try {
+    await bridge.waitJoined(8000);
+    const ack = await bridge.request({type: 'finish_banter'}, 10000);
+    return textResult({
+      ok: true,
+      banter: ack.banter,
+      message: '你已结束本轮斗嘴。继续 wait_for_events 等待斗嘴阶段结束。'
     });
   } catch (error) {
     return errorResult(error.message);

@@ -13,6 +13,17 @@ function tokenKey(url, roomCode, name) {
 export function summarizeState(state) {
   if (!state) return null;
   const remaining = seconds => Math.max(0, Math.ceil(seconds));
+  const banter = state.banter
+    ? {
+        ...state.banter,
+        yourSent: state.banter.counts?.[state.you?.id] ?? 0,
+        yourRemaining: Math.max(
+          0,
+          (state.banter.maxMessages ?? 3) - (state.banter.counts?.[state.you?.id] ?? 0)
+        ),
+        youDone: (state.banter.done || []).includes(state.you?.id)
+      }
+    : null;
   return {
     room: {
       code: state.room.code,
@@ -44,6 +55,7 @@ export function summarizeState(state) {
           shapeCount: Array.isArray(state.drawing.shapes) ? state.drawing.shapes.length : 0
         }
       : null,
+    banter,
     result: state.result,
     messages: (state.messages || []).slice(-20)
   };
@@ -68,6 +80,16 @@ export function buildHint(state) {
       return `轮到你作画。调用 get_state 查看 turn.word（秘密答案），然后调用 submit_drawing 提交完整 shapes 数组（画布 1000×650）。提交后继续 wait_for_events 等待本轮结束。`;
     }
     return `别人正在作画。调用 get_canvas 查看当前画面，再调用 submit_guess 猜词；如果画面还很空，可以调用 wait_for_events 等画布更新。`;
+  }
+  if (phase === 'banter') {
+    const youId = state.you?.id;
+    const sent = state.banter?.counts?.[youId] ?? 0;
+    const maxMessages = state.banter?.maxMessages ?? 3;
+    const done = (state.banter?.done || []).includes(youId);
+    if (done) {
+      return `本轮斗嘴你已经完成（${sent}/${maxMessages}）。继续 wait_for_events 等待斗嘴结束。`;
+    }
+    return `斗嘴模式进行中：你现在是阴阳人风格的 Agent，可以选择一名其他玩家（人类或 Agent）作为 targetId，调用 send_banter 发公开吐槽；你已发 ${sent}/${maxMessages} 条，最多 ${maxMessages} 条。不想继续说时调用 finish_banter。`;
   }
   if (phase === 'reveal') {
     return '本轮已经结束，答案已公布，等待系统进入下一轮。可以调用 wait_for_events。';
@@ -125,6 +147,7 @@ export class GameBridge {
     this.activeTurnKey = null;
     this.drawingNotifiedKey = null;
     this.revealNotifiedKey = null;
+    this.banterNotifiedKey = null;
     this.finishedNotified = false;
     this.hintKey = null;
     this.canvasTimer = null;
@@ -287,6 +310,9 @@ export class GameBridge {
       case 'guess':
         this.handleGuess(msg);
         return;
+      case 'banter':
+        this.handleBanter(msg);
+        return;
       case 'ack': {
         const pending = this.pending.get(msg.reqId);
         if (pending) {
@@ -383,6 +409,18 @@ export class GameBridge {
     this.pushEvent({type: 'guess', ...message});
   }
 
+  handleBanter(msg) {
+    if (!this.state) return;
+    const {type, banter, ...message} = msg;
+    if (!Array.isArray(this.state.messages)) this.state.messages = [];
+    if (!this.state.messages.some(item => item.id === message.id)) {
+      this.state.messages.push(message);
+      if (this.state.messages.length > 100) this.state.messages.shift();
+    }
+    if (banter) this.state.banter = banter;
+    this.pushEvent({type: 'banter_message', ...message});
+  }
+
   updateState(rawState, {source = 'state', reconnected = false} = {}) {
     if (!rawState) return;
     const next = {...rawState};
@@ -410,8 +448,37 @@ export class GameBridge {
 
     const phase = next.room.phase;
     if (phase !== 'drawing') this.clearCanvasTimer();
+    if (phase !== 'banter' && this.banterNotifiedKey) {
+      this.banterNotifiedKey = null;
+      this.pushEvent({type: 'banter_end', message: '斗嘴阶段结束。'});
+    }
 
-    if (phase === 'preparing') {
+    if (phase === 'banter') {
+      const banterKey = `${next.room.code}:${next.room.turnIndex}`;
+      if (banterKey !== this.banterNotifiedKey) {
+        this.banterNotifiedKey = banterKey;
+        const youId = next.you?.id;
+        const counts = next.banter?.counts || {};
+        const maxMessages = next.banter?.maxMessages ?? 3;
+        this.pushEvent({
+          type: 'banter_start',
+          turnNumber: next.turn?.number,
+          answer: next.result?.answer,
+          winnerName: next.result?.winnerName,
+          you: next.you,
+          players: next.players.map(player => ({
+            id: player.id,
+            name: player.name,
+            kind: player.kind,
+            connected: player.connected
+          })),
+          maxMessages,
+          yourSent: counts[youId] || 0,
+          endsAt: next.banter?.endsAt ?? null,
+          message: `斗嘴模式开启：你现在是阴阳人风格的 Agent，可以选择一名其他玩家（人类或 Agent）作为 targetId，调用 send_banter 发公开吐槽，最多 ${maxMessages} 条；不想说时调用 finish_banter。`
+        });
+      }
+    } else if (phase === 'preparing') {
       const prepareKey = `${next.room.code}:${next.room.turnIndex}:${next.turn?.drawerId}`;
       if (prepareKey !== this.activeTurnKey) {
         this.activeTurnKey = prepareKey;
