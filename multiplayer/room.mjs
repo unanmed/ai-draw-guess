@@ -85,12 +85,14 @@ export class Room {
   constructor(code, {
     maxPlayers = 8,
     revealDelayMs = 4000,
+    prepareTimeoutMs = 120000,
     now = () => Date.now(),
     onChange = null
   } = {}) {
     this.code = code;
     this.maxPlayers = Math.max(2, Math.min(MAX_PLAYERS_HARD_LIMIT, maxPlayers));
     this.revealDelayMs = revealDelayMs;
+    this.prepareTimeoutMs = prepareTimeoutMs;
     this.now = now;
     this.onChange = onChange;
 
@@ -113,6 +115,7 @@ export class Room {
     this.turnStartedAt = 0;
     this.turnEndsAt = 0;
     this.revealEndsAt = 0;
+    this.prepareEndsAt = 0;
     this.hint = null;
     this.result = null;
 
@@ -123,6 +126,15 @@ export class Room {
     this.turnTimer = null;
     this.hintTimer = null;
     this.nextTimer = null;
+    this.prepareTimer = null;
+  }
+
+  clearTimers() {
+    clearTimeout(this.turnTimer);
+    clearTimeout(this.hintTimer);
+    clearTimeout(this.nextTimer);
+    clearTimeout(this.prepareTimer);
+    this.turnTimer = this.hintTimer = this.nextTimer = this.prepareTimer = null;
   }
 
   touch() {
@@ -276,10 +288,10 @@ export class Room {
       throw fail('NOT_ENOUGH_WORDS', `这个题库只有 ${pool.length} 个词，不够本局使用，请减少轮数。`);
     }
 
-    clearTimeout(this.turnTimer);
-    clearTimeout(this.hintTimer);
-    clearTimeout(this.nextTimer);
-    this.turnTimer = this.hintTimer = this.nextTimer = null;
+    this.clearTimers();
+    this.prepareEndsAt = 0;
+    this.turnStartedAt = 0;
+    this.turnEndsAt = 0;
 
     for (const player of this.players.values()) {
       player.score = 0;
@@ -291,11 +303,11 @@ export class Room {
     this.order = shuffle([...this.players.keys()]);
     this.messages = [];
     this.addMessage('system', {text: `新一局开始：${this.players.size} 名玩家，共 ${totalTurns} 题`});
-    this.beginTurn(0);
+    this.beginPreparing(0);
     return this.result;
   }
 
-  beginTurn(index) {
+  beginPreparing(index) {
     this.turnIndex = index;
     this.drawerId = this.order[index];
     this.round = Math.floor(index / this.order.length) + 1;
@@ -304,21 +316,45 @@ export class Room {
     this.revision++;
     this.hint = null;
     this.result = null;
+    this.phase = 'preparing';
+    const now = this.now();
+    this.turnStartedAt = 0;
+    this.turnEndsAt = 0;
+    this.revealEndsAt = 0;
+    this.prepareEndsAt = this.prepareTimeoutMs > 0 ? now + this.prepareTimeoutMs : 0;
+
+    this.clearTimers();
+    const drawer = this.getPlayer(this.drawerId);
+    this.addMessage('system', {
+      text: `第 ${this.round}/${this.rounds} 轮 · 第 ${index + 1}/${this.totalTurns} 题 · ${drawer.name} 准备作画`
+    });
+
+    if (this.prepareTimeoutMs > 0) {
+      this.prepareTimer = setTimeout(() => {
+        this.prepareTimer = null;
+        if (this.phase === 'preparing') this.endTurn('prepare_timeout');
+      }, this.prepareTimeoutMs);
+      this.prepareTimer.unref?.();
+    }
+
+    this.changed();
+  }
+
+  markReady(playerId) {
+    this.getPlayer(playerId);
+    if (this.phase !== 'preparing') throw fail('BAD_PHASE', '当前不在准备阶段。');
+    if (playerId !== this.drawerId) throw fail('NOT_DRAWER', '只有本轮画手可以确认准备。');
+
+    clearTimeout(this.prepareTimer);
+    this.prepareTimer = null;
+    this.prepareEndsAt = 0;
     this.phase = 'drawing';
     const now = this.now();
     this.turnStartedAt = now;
     this.turnEndsAt = now + this.settings.turnSeconds * 1000;
-    this.revealEndsAt = 0;
-
-    clearTimeout(this.turnTimer);
-    clearTimeout(this.hintTimer);
-    clearTimeout(this.nextTimer);
-    this.turnTimer = this.hintTimer = this.nextTimer = null;
 
     const drawer = this.getPlayer(this.drawerId);
-    this.addMessage('system', {
-      text: `第 ${this.round}/${this.rounds} 轮 · 第 ${index + 1}/${this.totalTurns} 题 · ${drawer.name} 作画`
-    });
+    this.addMessage('system', {text: `${drawer.name} 开始作画`});
 
     this.turnTimer = setTimeout(() => {
       this.turnTimer = null;
@@ -342,16 +378,22 @@ export class Room {
     }
 
     this.changed();
+    return {
+      word: this.word.answer,
+      category: this.word.category,
+      length: chars.length,
+      turnSeconds: this.settings.turnSeconds,
+      startedAt: this.turnStartedAt,
+      endsAt: this.turnEndsAt
+    };
   }
 
   endTurn(reason, {winner = null, guess = null, points = {}} = {}) {
-    if (this.phase !== 'drawing' || !this.word) {
+    if ((this.phase !== 'drawing' && this.phase !== 'preparing') || !this.word) {
       throw fail('BAD_PHASE', '当前不在作画阶段。');
     }
-    clearTimeout(this.turnTimer);
-    clearTimeout(this.hintTimer);
-    clearTimeout(this.nextTimer);
-    this.turnTimer = this.hintTimer = this.nextTimer = null;
+    this.clearTimers();
+    this.prepareEndsAt = 0;
 
     const message = this.addMessage('answer', {text: `答案是「${this.word.answer}」`});
     this.result = {
@@ -376,7 +418,7 @@ export class Room {
         this.addMessage('system', {text: '本局结束'});
         this.changed();
       } else {
-        this.beginTurn(this.turnIndex + 1);
+        this.beginPreparing(this.turnIndex + 1);
       }
     }, this.revealDelayMs);
     this.nextTimer.unref?.();
@@ -456,14 +498,16 @@ export class Room {
 
   hostSkip(actorId) {
     this.requireHost(actorId);
-    if (this.phase !== 'drawing') throw fail('BAD_PHASE', '当前没有可跳过的回合。');
+    if (this.phase !== 'drawing' && this.phase !== 'preparing') {
+      throw fail('BAD_PHASE', '当前没有可跳过的回合。');
+    }
     const ended = this.endTurn('skipped');
     return ended.result;
   }
 
   snapshotFor(playerId) {
     const me = this.getPlayer(playerId);
-    const activeTurn = this.phase === 'drawing' || this.phase === 'reveal';
+    const activeTurn = this.phase === 'preparing' || this.phase === 'drawing' || this.phase === 'reveal';
     const isDrawer = this.phase === 'drawing' && this.drawerId === playerId;
     const drawer = this.drawerId ? this.players.get(this.drawerId) : null;
     const len = this.word ? Array.from(this.word.answer).length : 0;
@@ -511,8 +555,8 @@ export class Room {
         length: len,
         ...(isDrawer ? {word: this.word?.answer} : {}),
         hint: this.hint ? {...this.hint} : null,
-        startedAt: this.turnStartedAt,
-        endsAt: this.turnEndsAt
+        startedAt: this.phase === 'preparing' ? null : this.turnStartedAt,
+        endsAt: this.phase === 'preparing' ? null : this.turnEndsAt
       } : null,
       drawing: {
         drawerId: this.drawerId,
@@ -531,10 +575,7 @@ export class Room {
   }
 
   destroy() {
-    clearTimeout(this.turnTimer);
-    clearTimeout(this.hintTimer);
-    clearTimeout(this.nextTimer);
-    this.turnTimer = this.hintTimer = this.nextTimer = null;
+    this.clearTimers();
     this.onChange = null;
   }
 }

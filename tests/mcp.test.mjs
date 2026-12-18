@@ -112,16 +112,24 @@ test('MCP 桥接：加入房间、事件轮询、看图与作为画手/猜手行
   assert.ok(initialEvents.events.some(event => event.type === 'joined'));
 
   host.send({type: 'start_game', reqId: 2});
-  const hostDrawingState = await host.waitFor('state', state => state.room.phase === 'drawing');
-  const startEvents = await waitBridgeEvent(bridge, event => event.type === 'turn_start');
-  const turnStart = startEvents.find(event => event.type === 'turn_start');
-  assert.equal(typeof turnStart.youAreDrawer, 'boolean');
+  const hostPrepare = await host.waitFor('state', state => state.room.phase === 'preparing');
+  const prepareEvents = await waitBridgeEvent(bridge, event => event.type === 'turn_prepare');
+  const turnPrepare = prepareEvents.find(event => event.type === 'turn_prepare');
+  assert.equal(typeof turnPrepare.youAreDrawer, 'boolean');
+  assert.equal(turnPrepare.youAreDrawer, hostPrepare.turn.drawerId === bridge.state.you.id);
+  assert.equal(summarizeState(bridge.state).turn.word, undefined);
 
   const shapes = [{type: 'ellipse', x: 500, y: 300, rx: 120, ry: 90, color: '#202633', fill: '#ffd54a', width: 6}];
 
-  if (turnStart.youAreDrawer) {
+  if (turnPrepare.youAreDrawer) {
+    const readyAck = await bridge.request({type: 'mark_ready'});
+    assert.equal(typeof readyAck.word, 'string');
+    assert.ok(readyAck.word.length > 0);
+    const startEvents = await waitBridgeEvent(bridge, event => event.type === 'turn_start');
+    const turnStart = startEvents.find(event => event.type === 'turn_start');
+    assert.equal(turnStart.word, readyAck.word);
     const summary = summarizeState(bridge.state);
-    assert.equal(typeof summary.turn.word, 'string');
+    assert.equal(summary.turn.word, readyAck.word);
     const canvas = bridge.getCanvas();
     assert.equal(canvas.mimeType, 'image/png');
     assert.equal(pngBuffer(canvas.base64).toString('hex', 0, 8), '89504e470d0a1a0a');
@@ -132,13 +140,21 @@ test('MCP 桥接：加入房间、事件轮询、看图与作为画手/猜手行
     const hostDraw = await host.waitFor('drawing');
     assert.equal(hostDraw.shapes.length, 1);
 
-    host.send({type: 'submit_guess', reqId: 3, text: bridge.state.turn.word});
+    await host.waitFor('state', state => state.room.phase === 'drawing');
+    host.send({type: 'submit_guess', reqId: 3, text: readyAck.word});
     const guessAck = await host.waitFor('ack', msg => msg.reqId === 3);
     assert.equal(guessAck.correct, true);
   } else {
-    const hostIsDrawer = hostDrawingState.turn.drawerId === hostDrawingState.you.id;
+    const hostIsDrawer = hostPrepare.turn.drawerId === hostPrepare.you.id;
     assert.equal(hostIsDrawer, true);
-    assert.equal(typeof hostDrawingState.turn.word, 'string');
+    host.send({type: 'mark_ready', reqId: 40});
+    const readyAck = await host.waitFor('ack', msg => msg.reqId === 40);
+    assert.equal(typeof readyAck.word, 'string');
+    const startEvents = await waitBridgeEvent(bridge, event => event.type === 'turn_start');
+    const turnStart = startEvents.find(event => event.type === 'turn_start');
+    assert.equal(turnStart.youAreDrawer, false);
+    const hostDrawingState = await host.waitFor('state', state => state.room.phase === 'drawing');
+    assert.equal(hostDrawingState.turn.word, readyAck.word);
     host.send({type: 'submit_drawing', reqId: 3, shapes});
     await host.waitFor('ack', msg => msg.reqId === 3);
     await waitBridgeEvent(bridge, event => event.type === 'canvas_changed');
@@ -147,7 +163,7 @@ test('MCP 桥接：加入房间、事件轮询、看图与作为画手/猜手行
     assert.equal(canvas.meta.category, hostDrawingState.turn.category);
     assert.equal(pngBuffer(canvas.base64).toString('hex', 0, 8), '89504e470d0a1a0a');
 
-    const guessAck = await bridge.request({type: 'submit_guess', text: hostDrawingState.turn.word});
+    const guessAck = await bridge.request({type: 'submit_guess', text: readyAck.word});
     assert.equal(guessAck.correct, true);
   }
 
@@ -198,7 +214,7 @@ test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events
   await client.connect(transport);
   const tools = await client.listTools();
   const names = tools.tools.map(tool => tool.name).sort();
-  assert.deepEqual(names, ['get_canvas', 'get_state', 'submit_drawing', 'submit_guess', 'wait_for_events']);
+  assert.deepEqual(names, ['get_canvas', 'get_state', 'mark_ready', 'submit_drawing', 'submit_guess', 'wait_for_events']);
 
   const stateResult = await client.callTool({name: 'get_state', arguments: {}});
   assert.equal(stateResult.isError ?? false, false);
@@ -225,6 +241,10 @@ test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events
   const badDrawing = await client.callTool({name: 'submit_drawing', arguments: {shapes: [{type: 'line', points: [[1, 1]]}]}});
   assert.equal(badDrawing.isError, true);
   assert.match(badDrawing.content[0].text, /错误|笔画|画手/);
+
+  const earlyReady = await client.callTool({name: 'mark_ready', arguments: {}});
+  assert.equal(earlyReady.isError, true);
+  assert.match(earlyReady.content[0].text, /准备阶段|画手/);
 
   // 合法形状应通过输入 schema 校验，再被服务器以“当前不在作画阶段”拒绝
   const validShapeButWrongPhase = await client.callTool({

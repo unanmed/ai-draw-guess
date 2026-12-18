@@ -86,13 +86,30 @@ test('房间：经典轮流画猜、计分、答案保密与下一轮', async ()
   const host = room.join({name: '甲'}).player;
   const guest = room.join({name: '乙'}).player;
   room.start(host.id);
-  assert.equal(room.phase, 'drawing');
+  assert.equal(room.phase, 'preparing');
   assert.equal(room.totalTurns, 2);
   assert.equal(room.turnIndex, 0);
 
   const drawerId = room.drawerId;
   const guesser = drawerId === host.id ? guest : host;
   const drawer = drawerId === host.id ? host : guest;
+  const prepareDrawerState = room.snapshotFor(drawer.id);
+  const prepareGuesserState = room.snapshotFor(guesser.id);
+  assert.equal(prepareDrawerState.turn.word, undefined);
+  assert.equal(prepareGuesserState.turn.word, undefined);
+  assert.equal(prepareDrawerState.turn.endsAt, null);
+  assert.equal(prepareDrawerState.room.deadline, null);
+  assert.equal(JSON.stringify(prepareDrawerState).includes(room.word.answer), false);
+  assert.throws(() => room.markReady(guesser.id), /画手/);
+  assert.throws(() => room.submitDrawing(drawer.id, [{type: 'line', points: [[0, 0], [1, 1]]}]), /作画阶段/);
+  assert.throws(() => room.submitGuess(guesser.id, '还不能猜'), /猜题阶段/);
+
+  const ready = room.markReady(drawer.id);
+  assert.equal(room.phase, 'drawing');
+  assert.equal(ready.word, room.word.answer);
+  assert.equal(ready.category, room.word.category);
+  assert.equal(ready.length, Array.from(ready.word).length);
+
   const drawerState = room.snapshotFor(drawer.id);
   const guesserState = room.snapshotFor(guesser.id);
   assert.equal(typeof drawerState.turn.word, 'string');
@@ -137,11 +154,14 @@ test('房间：经典轮流画猜、计分、答案保密与下一轮', async ()
   assert.equal(room.snapshotFor(host.id).result.answer, answer);
   assert.equal(room.snapshotFor(guest.id).result.answer, answer);
 
-  // 公布后自动进入第二题
+  // 公布后自动进入第二题的准备阶段
   await delay(30);
-  assert.equal(room.phase, 'drawing');
+  assert.equal(room.phase, 'preparing');
   assert.equal(room.turnIndex, 1);
   assert.equal(room.drawerId, guesser.id);
+  assert.equal(room.snapshotFor(room.drawerId).turn.word, undefined);
+  room.markReady(room.drawerId);
+  assert.equal(room.phase, 'drawing');
   const secondDrawerState = room.snapshotFor(room.drawerId);
   assert.equal(typeof secondDrawerState.turn.word, 'string');
 
@@ -158,6 +178,30 @@ test('房间：经典轮流画猜、计分、答案保密与下一轮', async ()
   assert.ok(Array.isArray(finished.messages));
   assert.equal(finished.messages.some(message => message.kind === 'answer'), true);
   room.destroy();
+});
+
+test('房间：准备阶段超时会跳过本题，房主也可在准备阶段直接跳过', async () => {
+  const timeoutRoom = new Room('ROOM03', {revealDelayMs: 15, prepareTimeoutMs: 20});
+  const host = timeoutRoom.join({name: '甲'}).player;
+  timeoutRoom.join({name: '乙'});
+  timeoutRoom.start(host.id);
+  assert.equal(timeoutRoom.phase, 'preparing');
+  await delay(35);
+  assert.equal(timeoutRoom.phase, 'reveal');
+  assert.equal(timeoutRoom.result.reason, 'prepare_timeout');
+  assert.equal(timeoutRoom.result.winnerId, null);
+  timeoutRoom.destroy();
+
+  const skipRoom = new Room('ROOM04', {revealDelayMs: 15, prepareTimeoutMs: 120000});
+  const host2 = skipRoom.join({name: '甲'}).player;
+  skipRoom.join({name: '乙'});
+  skipRoom.start(host2.id);
+  assert.equal(skipRoom.phase, 'preparing');
+  const skipped = skipRoom.hostSkip(host2.id);
+  assert.equal(skipped.reason, 'skipped');
+  assert.equal(skipRoom.phase, 'reveal');
+  assert.equal(skipRoom.result.reason, 'skipped');
+  skipRoom.destroy();
 });
 
 test('房间：进行中掉线保留座位，新玩家不能中途加入', () => {
@@ -268,18 +312,29 @@ test('服务器：WebSocket 建房、双人游戏、绘图广播与猜词', asyn
 
   host.send({type: 'start_game', reqId: 4});
   await host.waitFor('ack', msg => msg.reqId === 4);
-  const hostState = await host.waitFor('state', state => state.room.phase === 'drawing');
-  const guestState = await guest.waitFor('state', state => state.room.phase === 'drawing');
+  const hostPrepare = await host.waitFor('state', state => state.room.phase === 'preparing');
+  const guestPrepare = await guest.waitFor('state', state => state.room.phase === 'preparing');
+  assert.equal(hostPrepare.turn.word, undefined);
+  assert.equal(guestPrepare.turn.word, undefined);
+  assert.equal(hostPrepare.turn.endsAt, null);
+  assert.equal(hostPrepare.room.deadline, null);
 
-  const hostIsDrawer = hostState.turn.drawerId === hostState.you.id;
-  assert.notEqual(hostIsDrawer, guestState.turn.drawerId === guestState.you.id);
+  const hostIsDrawer = hostPrepare.turn.drawerId === hostPrepare.you.id;
+  assert.notEqual(hostIsDrawer, guestPrepare.turn.drawerId === guestPrepare.you.id);
   const drawerClient = hostIsDrawer ? host : guest;
   const guesserClient = hostIsDrawer ? guest : host;
+  drawerClient.send({type: 'mark_ready', reqId: 40});
+  const readyAck = await drawerClient.waitFor('ack', msg => msg.reqId === 40);
+  assert.equal(typeof readyAck.word, 'string');
+  assert.ok(readyAck.word.length > 0);
+  assert.ok(readyAck.endsAt > readyAck.startedAt);
+  const hostState = await host.waitFor('state', state => state.room.phase === 'drawing');
+  const guestState = await guest.waitFor('state', state => state.room.phase === 'drawing');
   const drawerState = hostIsDrawer ? hostState : guestState;
   const guesserState = hostIsDrawer ? guestState : hostState;
-  assert.equal(typeof drawerState.turn.word, 'string');
+  assert.equal(drawerState.turn.word, readyAck.word);
   assert.equal(guesserState.turn.word, undefined);
-  assert.equal(JSON.stringify(guesserState).includes(drawerState.turn.word), false);
+  assert.equal(JSON.stringify(guesserState).includes(readyAck.word), false);
 
   const shapes = [
     {type: 'ellipse', x: 500, y: 300, rx: 120, ry: 90, color: '#202633', fill: '#ffd54a', width: 6},
@@ -311,9 +366,17 @@ test('服务器：WebSocket 建房、双人游戏、绘图广播与猜词', asyn
   assert.equal(revealGuest.result.answer, drawerState.turn.word);
   assert.equal(revealHost.players.find(player => player.id === guesserState.you.id).score, correctAck.points[guesserState.you.id]);
 
-  // 等一下让房间进入第二题，然后确认原来画手现在成为猜手
-  const nextState = await host.waitFor('state', state => state.room.phase === 'drawing' && state.room.turnIndex === 1);
-  assert.equal(nextState.turn.drawerId, guesserState.you.id);
+  // 等一下让房间进入第二题的准备阶段，原画手成为新画手；确认新画手准备后才开始
+  const nextPrepare = await host.waitFor('state', state => state.room.phase === 'preparing' && state.room.turnIndex === 1);
+  assert.equal(nextPrepare.turn.drawerId, guesserState.you.id);
+  assert.equal(nextPrepare.turn.word, undefined);
+  const nextDrawerClient = nextPrepare.turn.drawerId === hostState.you.id ? host : guest;
+  nextDrawerClient.send({type: 'mark_ready', reqId: 41});
+  const nextReadyAck = await nextDrawerClient.waitFor('ack', msg => msg.reqId === 41);
+  assert.equal(typeof nextReadyAck.word, 'string');
+  const nextDrawerState = await nextDrawerClient.waitFor('state', state => state.room.phase === 'drawing' && state.room.turnIndex === 1);
+  assert.equal(nextDrawerState.turn.drawerId, guesserState.you.id);
+  assert.equal(nextDrawerState.turn.word, nextReadyAck.word);
 
   // 非房主不能开始新一局
   guest.send({type: 'start_game', reqId: 8});

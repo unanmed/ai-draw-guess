@@ -60,6 +60,7 @@ export function createMultiplayerServer({
   maxPlayers = Number(process.env.MAX_PLAYERS || 8),
   revealDelayMs = Number(process.env.REVEAL_DELAY_MS ?? 4000),
   roomTtlMs = Number(process.env.ROOM_TTL_MS ?? 30 * 60 * 1000),
+  prepareTimeoutMs = Number(process.env.PREPARE_TIMEOUT_MS ?? 120000),
   heartbeatMs = Number(process.env.HEARTBEAT_MS ?? 20000),
   staleMs = Number(process.env.STALE_MS ?? 65000),
   tlsCert = process.env.TLS_CERT || '',
@@ -272,6 +273,7 @@ export function createMultiplayerServer({
       room = new Room(code, {
         maxPlayers: Number.isFinite(maxPlayers) ? maxPlayers : 8,
         revealDelayMs: Number.isFinite(revealDelayMs) ? revealDelayMs : 4000,
+        prepareTimeoutMs: Number.isFinite(prepareTimeoutMs) ? prepareTimeoutMs : 120000,
         onChange: changedRoom => broadcastState(changedRoom)
       });
       rooms.set(code, room);
@@ -342,6 +344,11 @@ export function createMultiplayerServer({
       case 'start_game': {
         room.start(playerId);
         send(ws, {type: 'ack', reqId, ok: true});
+        return;
+      }
+      case 'mark_ready': {
+        const result = room.markReady(playerId);
+        send(ws, {type: 'ack', reqId, ok: true, ...result});
         return;
       }
       case 'submit_drawing': {

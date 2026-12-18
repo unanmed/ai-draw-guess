@@ -177,6 +177,16 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .banner .timer { margin-left: auto; font-variant-numeric: tabular-nums; font-weight: 800; color: #ffd54a; }
 
 .host-controls { display: flex; justify-content: flex-end; }
+.ready-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: #fff3cd;
+  border: 1px solid #f1d58a;
+  border-radius: var(--radius);
+  padding: 10px 14px;
+}
 
 .canvas-wrap {
   position: relative;

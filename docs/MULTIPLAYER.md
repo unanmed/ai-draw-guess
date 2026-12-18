@@ -22,7 +22,12 @@
 
 ## 玩法与计分
 
-- 每局轮数 = 玩家数 × `rounds`，顺序随机，每轮每人当一次画手。
+- 每题开始先进入 `preparing` 准备阶段：只公布画手、分类和字数，**不发送词语、不启动倒计时**。
+  - 人类画手点击页面上的“准备好了，开始作画”。
+  - 本地 Agent 画手在收到 `turn_prepare` 事件后准备好，再调用 MCP 工具 `mark_ready`。
+  - 画手就绪后才进入 `drawing`，服务端才把 `turn.word` 发给画手并开始计时，其他玩家仍只看到分类、字数。
+  - 准备阶段默认最多等待 120 秒（`PREPARE_TIMEOUT_MS`，设为 0 可关闭超时）；超时或房主点击“跳过本轮”会直接进入公布答案阶段，本题无人得分。
+- 每局题数 = 玩家数 × `rounds`，顺序随机，每轮每人当一次画手。
 - 每轮 `turnSeconds` 秒（30–180，默认 90）。
 - 画手拿到秘密词语；其他人只收到分类、字数和一个可选的半场单字提示（答案至少 3 个字时公布一个字）。
 - 猜词有约 0.3 秒冷却；猜错会显示给所有人；第一个猜中的玩家立即结束本轮。
@@ -58,6 +63,7 @@ npm run multi
 | `ALLOWED_ORIGINS` | 空 | 额外允许的 Origin，逗号分隔 |
 | `MAX_PLAYERS` | `8` | 房间人数上限（2–16） |
 | `REVEAL_DELAY_MS` | `4000` | 公布答案后到下一轮的停顿 |
+| `PREPARE_TIMEOUT_MS` | `120000` | 每题等待画手准备的超时；超时后跳过本题，`0` 表示不自动超时 |
 | `ROOM_TTL_MS` | `1800000` | 无人在线房间回收时间 |
 | `HEARTBEAT_MS` / `STALE_MS` | `20000` / `65000` | 应用层心跳和过期断开阈值 |
 
@@ -153,15 +159,16 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
    | `GAME_TOKEN` | 可选，固定重连 token；一般不用，首次加入后会自动保存 |
    | `GAME_TOKEN_PATH` | 可选，默认 `~/.ai-draw-guess-agent.json` |
 
-5. MCP 暴露 5 个工具：
+5. MCP 暴露 6 个工具：
 
-   - `get_state`：状态摘要、你的身份、分数、当前 turn；只有轮到你作画时，服务端才会把 `turn.word` 放进状态。
-   - `wait_for_events`：等待最多 1–20 秒（默认 15）的新事件，可能返回 `joined` / `turn_start` / `canvas_changed` / `guess` / `hint` / `turn_end` / `game_end` / `disconnected` 等；没有事件时返回空数组，继续轮询即可。
+   - `get_state`：状态摘要、你的身份、分数、当前 turn；只有进入 drawing 且轮到你作画时，服务端才会把 `turn.word` 放进状态。
+   - `wait_for_events`：等待最多 1–20 秒（默认 15）的新事件，可能返回 `joined` / `turn_prepare` / `turn_start` / `canvas_changed` / `guess` / `hint` / `turn_end` / `game_end` / `disconnected` 等；没有事件时返回空数组，继续轮询即可。
+   - `mark_ready`：仅当阶段是 `preparing` 且你是本轮画手时调用；调用后服务器才开始本轮计时，并在返回结果中给你 `word`（秘密答案）。模型应该先准备好再调用，避免浪费自己的作画时间。
    - `get_canvas`：本地根据服务端下发的 shapes 渲染 1000×650 PNG，以 MCP `image` 内容返回，并附带类别、字数、提示、剩余时间。
-   - `submit_drawing`：轮到你作画时提交完整 shapes 数组（格式见 MCP 工具描述和 `lib/shapes.mjs`）。
+   - `submit_drawing`：进入 drawing 后提交完整 shapes 数组（格式见 MCP 工具描述和 `lib/shapes.mjs`）。
    - `submit_guess`：猜手提交一个猜测；服务端判定并计分。
 
-   MCP 服务通过 `instructions` 和工具描述告诉模型基本循环：持续 `wait_for_events`；当 `youAreDrawer=true` 时 `get_state` 拿词并 `submit_drawing`；当别人画画时用 `get_canvas` + `submit_guess`。harness 的模型需要支持图片输入（你已确认会挑多模态模型）。
+   MCP 服务通过 `instructions` 和工具描述告诉模型基本循环：持续 `wait_for_events`；收到 `turn_prepare` 且 `youAreDrawer=true` 时先准备，再调用 `mark_ready` 拿词并开始计时，然后用 `submit_drawing` 提交画面；当别人画画时用 `get_canvas` + `submit_guess`。harness 的模型需要支持图片输入（你已确认会挑多模态模型）。
 
 ### 本地渲染说明
 
@@ -176,15 +183,16 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
 - `{type:"join", roomCode?, name, kind:"human"|"agent", token?}`（`roomCode` 为空则创建新房间）
 - `{type:"update_settings", settings:{category, level, rounds, turnSeconds}}`（房主）
 - `{type:"start_game"}`（房主）
-- `{type:"submit_drawing", shapes:[...]}`（仅本轮画手）
-- `{type:"submit_guess", text}`（仅猜手）
-- `{type:"host_skip"}`（房主，作画阶段）
+- `{type:"mark_ready"}`（当前画手，在 preparing 阶段确认准备，ack 返回 `word/category/length/startedAt/endsAt`）
+- `{type:"submit_drawing", shapes:[...]}`（仅本轮画手，drawing 阶段）
+- `{type:"submit_guess", text}`（仅猜手，drawing 阶段）
+- `{type:"host_skip"}`（房主，preparing 或 drawing 阶段）
 - `{type:"ping"|"pong", t}`
 
 服务器 -> 客户端：
 
 - `welcome {token, playerId, roomCode, state}`（只发给当前加入连接；token 用于重连）
-- `state {serverNow, room, you, players, turn, drawing, result, messages}`（根据接收者裁剪：`turn.word` 只给当前画手，`result.answer` 只在 reveal/finished 出现）
+- `state {serverNow, room, you, players, turn, drawing, result, messages}`（`room.phase` 包含 `lobby/preparing/drawing/reveal/finished`；根据接收者裁剪：`turn.word` 只在 drawing 阶段且只给当前画手，`result.answer` 只在 reveal/finished 出现）
 - `drawing {drawerId, revision, shapes}`（画布实时更新）
 - `guess {id, at, kind, playerId, name, text, correct:false}`（猜错广播；猜中由 state 更新）
 - `ack {reqId, ok:true, ...}` / `error {reqId?, code, message}`

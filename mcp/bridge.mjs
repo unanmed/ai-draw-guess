@@ -32,7 +32,9 @@ export function summarizeState(state) {
     turn: state.turn
       ? {
           ...state.turn,
-          remainingSeconds: remaining((state.turn.endsAt - state.serverNow) / 1000)
+          remainingSeconds: state.turn.endsAt == null
+            ? null
+            : remaining((state.turn.endsAt - state.serverNow) / 1000)
         }
       : null,
     drawing: state.drawing
@@ -52,6 +54,13 @@ export function buildHint(state) {
   const {phase} = state.room;
   if (phase === 'lobby') {
     return '现在在房间大厅，等待房主开始游戏。可以反复调用 wait_for_events 等待；也可以调用 get_state 查看玩家和设置。';
+  }
+  if (phase === 'preparing') {
+    const isDrawer = state.turn?.drawerId === state.you?.id;
+    if (isDrawer) {
+      return '轮到你准备作画。准备好后调用 mark_ready；服务器收到后才会发送秘密词语并开始本轮计时。还不确定怎么画时可以先不调用。';
+    }
+    return `等待 ${state.turn?.drawerName || '画手'} 准备作画，计时尚未开始。继续调用 wait_for_events 等待。`;
   }
   if (phase === 'drawing') {
     const isDrawer = state.turn?.drawerId === state.you?.id;
@@ -114,6 +123,7 @@ export class GameBridge {
     this.readyWaiters = [];
 
     this.activeTurnKey = null;
+    this.drawingNotifiedKey = null;
     this.revealNotifiedKey = null;
     this.finishedNotified = false;
     this.hintKey = null;
@@ -401,13 +411,41 @@ export class GameBridge {
     const phase = next.room.phase;
     if (phase !== 'drawing') this.clearCanvasTimer();
 
-    if (phase === 'drawing') {
-      const turnKey = `${next.room.code}:${next.room.turnIndex}:${next.turn?.drawerId}`;
-      if (turnKey !== this.activeTurnKey) {
-        this.activeTurnKey = turnKey;
+    if (phase === 'preparing') {
+      const prepareKey = `${next.room.code}:${next.room.turnIndex}:${next.turn?.drawerId}`;
+      if (prepareKey !== this.activeTurnKey) {
+        this.activeTurnKey = prepareKey;
+        this.drawingNotifiedKey = null;
         this.revealNotifiedKey = null;
         this.finishedNotified = false;
         this.hintKey = null;
+        const isDrawer = next.turn?.drawerId === next.you?.id;
+        this.pushEvent({
+          type: 'turn_prepare',
+          turnNumber: next.turn?.number,
+          totalTurns: next.turn?.total,
+          round: next.turn?.round,
+          drawerId: next.turn?.drawerId,
+          drawerName: next.turn?.drawerName,
+          youAreDrawer: isDrawer,
+          category: next.turn?.category,
+          length: next.turn?.length,
+          message: isDrawer
+            ? '轮到你准备作画。准备好后调用 mark_ready，服务器才会发送秘密词语并开始本轮计时。'
+            : `等待 ${next.turn?.drawerName} 准备作画，计时尚未开始。`
+        });
+      }
+    } else if (phase === 'drawing') {
+      const turnKey = `${next.room.code}:${next.room.turnIndex}:${next.turn?.drawerId}`;
+      if (turnKey !== this.activeTurnKey) {
+        this.activeTurnKey = turnKey;
+        this.drawingNotifiedKey = null;
+        this.revealNotifiedKey = null;
+        this.finishedNotified = false;
+        this.hintKey = null;
+      }
+      if (this.drawingNotifiedKey !== turnKey) {
+        this.drawingNotifiedKey = turnKey;
         const isDrawer = next.turn?.drawerId === next.you?.id;
         this.pushEvent({
           type: 'turn_start',
@@ -422,7 +460,7 @@ export class GameBridge {
           ...(isDrawer ? {word: next.turn?.word} : {}),
           endsAt: next.turn?.endsAt,
           message: isDrawer
-            ? '轮到你作画。调用 get_state 查看 turn.word，然后用 submit_drawing 提交画面。'
+            ? '计时已经开始。用 mark_ready 返回的词语（或 get_state 的 turn.word）构思画面，然后用 submit_drawing 提交。'
             : `轮到 ${next.turn?.drawerName} 作画。你负责猜词，可调用 get_canvas 查看画面并用 submit_guess 猜词。`
         });
       }
@@ -452,6 +490,7 @@ export class GameBridge {
       if (!this.finishedNotified) {
         this.finishedNotified = true;
         this.activeTurnKey = null;
+        this.drawingNotifiedKey = null;
         const ranking = [...next.players].sort((a, b) => b.score - a.score);
         this.pushEvent({
           type: 'game_end',
@@ -461,6 +500,7 @@ export class GameBridge {
       }
     } else if (phase === 'lobby') {
       this.activeTurnKey = null;
+      this.drawingNotifiedKey = null;
       this.finishedNotified = false;
     }
 

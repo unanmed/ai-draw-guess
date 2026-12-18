@@ -16,6 +16,8 @@ const els = {
   leaveButton: $('leaveButton'),
   toast: $('toast'),
   banner: $('banner'),
+  readyControls: $('readyControls'),
+  readyButton: $('readyButton'),
   hostControls: $('hostControls'),
   skipButton: $('skipButton'),
   canvasWrap: $('canvasWrap'),
@@ -404,6 +406,14 @@ function renderBanner() {
   let html = '';
   if (phase === 'lobby') {
     html = `<strong>等待开始</strong><span class="meta">房间里有 ${state.players.length} 名玩家</span>`;
+  } else if (phase === 'preparing') {
+    const turn = state.turn;
+    const isDrawer = turn.drawerId === state.you.id;
+    if (isDrawer) {
+      html = `<strong>轮到你作画</strong><span class="meta">准备好后点击“准备好了，开始作画”，计时才会开始</span>`;
+    } else {
+      html = `<strong>${esc(turn.drawerName)} 准备作画</strong><span class="meta">${esc(turn.category)} · ${turn.length} 字 · 等待画手准备，计时尚未开始…</span>`;
+    }
   } else if (phase === 'drawing') {
     const turn = state.turn;
     const isDrawer = turn.drawerId === state.you.id;
@@ -424,6 +434,8 @@ function renderBanner() {
       extra = `答案：${esc(result.answer)} · ${esc(result.winnerName)} 猜中${winnerPoints != null ? ` +${winnerPoints} 分` : ''}${drawerPoints != null ? ` · 画手 +${drawerPoints} 分` : ''}`;
     } else if (result?.reason === 'timeout') {
       extra = `答案：${esc(result.answer)} · 时间到，没有人猜中`;
+    } else if (result?.reason === 'prepare_timeout') {
+      extra = `答案：${esc(result?.answer)} · 等待画手准备超时，本轮已跳过`;
     } else {
       extra = `答案：${esc(result?.answer)} · 本轮已跳过`;
     }
@@ -534,7 +546,8 @@ function renderLobbyAndFinished() {
   const showLobby = phase === 'lobby' || phase === 'finished';
   els.lobbyPanel.hidden = !showLobby;
   els.finishedPanel.hidden = phase !== 'finished';
-  els.hostControls.hidden = !(phase === 'drawing' && isHost);
+  els.hostControls.hidden = !(isHost && (phase === 'drawing' || phase === 'preparing'));
+  els.readyControls.hidden = !(phase === 'preparing' && state.turn?.drawerId === state.you.id);
 
   if (showLobby) {
     els.lobbyTitle.textContent = phase === 'finished' ? '准备下一局' : '房间大厅';
@@ -579,6 +592,11 @@ function renderCanvasOverlay() {
     els.canvasOverlay.textContent = state.you.isHost && state.players.filter(p => p.connected).length < 2
       ? '把房间链接发给朋友，或让本地 Agent 加入后开始'
       : '等待房主开始游戏';
+  } else if (state.room.phase === 'preparing') {
+    els.canvasOverlay.hidden = false;
+    els.canvasOverlay.textContent = state.turn?.drawerId === state.you.id
+      ? '准备好后点击上方“准备好了，开始作画”'
+      : `等待 ${state.turn?.drawerName || '画手'} 准备作画…`;
   } else {
     els.canvasOverlay.hidden = true;
   }
@@ -590,7 +608,12 @@ function renderGuessUI() {
   const canGuess = phase === 'drawing' && !isDrawer;
   els.guessInput.disabled = !canGuess;
   els.guessButton.disabled = !canGuess;
-  if (phase === 'drawing') {
+  if (phase === 'preparing') {
+    els.guessInput.placeholder = '等待画手准备…';
+    els.guessHint.textContent = state.turn?.drawerId === state.you.id
+      ? '准备好后点击上方按钮，计时和发词才会开始。'
+      : `等待 ${state.turn?.drawerName || '画手'} 准备作画，计时尚未开始。`;
+  } else if (phase === 'drawing') {
     els.guessInput.placeholder = isDrawer ? '你是画手，不能猜词' : '输入你的猜测…';
     els.guessHint.textContent = isDrawer ? '你是本轮画手，其他玩家正在猜你的画。' : '看画猜词，猜中立即结束本轮并获得分数。';
   } else if (phase === 'reveal') {
@@ -723,6 +746,7 @@ function resetRoomUi() {
   els.drawTools.hidden = true;
   els.lobbyPanel.hidden = true;
   els.finishedPanel.hidden = true;
+  els.readyControls.hidden = true;
   els.hostControls.hidden = true;
   els.canvasOverlay.hidden = true;
   els.board.classList.remove('can-draw');
@@ -824,6 +848,11 @@ function bindEvents() {
   els.startButton.addEventListener('click', () => {
     if (els.startButton.disabled) return;
     send({type: 'start_game'});
+  });
+
+  els.readyButton.addEventListener('click', () => {
+    if (!state || state.room.phase !== 'preparing' || state.turn?.drawerId !== state.you.id) return;
+    send({type: 'mark_ready'});
   });
 
   els.skipButton.addEventListener('click', () => {
