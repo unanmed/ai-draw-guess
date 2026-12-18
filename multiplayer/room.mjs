@@ -186,10 +186,15 @@ export class Room {
     }
   }
 
+  hasConnectedHuman() {
+    return [...this.players.values()].some(player => player.connected && player.kind === 'human');
+  }
+
   reassignHost() {
-    if (this.hostId && this.players.get(this.hostId)?.connected) return;
-    const next = [...this.players.values()].find(player => player.connected);
-    if (next) this.hostId = next.id;
+    const current = this.hostId ? this.players.get(this.hostId) : null;
+    if (current && current.connected && current.kind === 'human') return;
+    const next = [...this.players.values()].find(player => player.connected && player.kind === 'human');
+    this.hostId = next?.id || null;
   }
 
   join({name, token, kind = 'human'} = {}) {
@@ -227,7 +232,8 @@ export class Room {
       joinedAt: this.now()
     };
     this.players.set(player.id, player);
-    if (!this.hostId) this.hostId = player.id;
+    // 房主只能是人类玩家；Agent 不能通过加入空房间获得房主身份。
+    if (!this.hostId && player.kind === 'human') this.hostId = player.id;
     if (this.phase === 'lobby' || this.phase === 'finished') {
       this.addMessage('system', {text: `${player.name} 加入了房间`});
     }
@@ -236,7 +242,7 @@ export class Room {
 
   disconnect(playerId) {
     const player = this.players.get(playerId);
-    if (!player) return {removed: false, empty: true};
+    if (!player) return {removed: false, empty: !this.hasConnectedHuman()};
     player.connected = false;
     this.touch();
     if (this.phase === 'lobby' || this.phase === 'finished') {
@@ -244,16 +250,18 @@ export class Room {
       this.addMessage('system', {text: `${player.name} 离开了房间`});
       if (this.hostId === playerId) this.hostId = null;
       this.reassignHost();
+      const noHuman = !this.hasConnectedHuman();
       this.changed();
-      return {removed: true, empty: this.players.size === 0};
+      return {removed: true, empty: noHuman};
     }
     this.addMessage('system', {text: `${player.name} 暂时掉线`});
     if (this.hostId === playerId) {
       this.hostId = null;
       this.reassignHost();
     }
+    const noHuman = !this.hasConnectedHuman();
     this.changed();
-    return {removed: false, empty: [...this.players.values()].every(p => !p.connected)};
+    return {removed: false, empty: noHuman};
   }
 
   updateSettings(actorId, input) {
@@ -572,6 +580,10 @@ export class Room {
 
   isEmpty() {
     return this.players.size === 0;
+  }
+
+  hasNoConnectedHuman() {
+    return !this.hasConnectedHuman();
   }
 
   destroy() {

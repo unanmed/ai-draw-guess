@@ -180,6 +180,44 @@ test('房间：经典轮流画猜、计分、答案保密与下一轮', async ()
   room.destroy();
 });
 
+test('房间：房主只传给连接中的人类，Agent 永远不会成为房主，无人类时返回关闭信号', () => {
+  const room = new Room('ROOM05', {revealDelayMs: 15});
+  const host = room.join({name: '人类房主', kind: 'human'}).player;
+  const agent = room.join({name: 'Agent', kind: 'agent'}).player;
+  const human2 = room.join({name: '人类2', kind: 'human'}).player;
+  room.start(host.id);
+  assert.equal(room.phase, 'preparing');
+
+  const transfer = room.disconnect(host.id);
+  assert.equal(transfer.removed, false);
+  assert.equal(transfer.empty, false);
+  assert.equal(room.hostId, human2.id);
+  assert.notEqual(room.hostId, agent.id);
+
+  const closed = room.disconnect(human2.id);
+  assert.equal(closed.removed, false);
+  assert.equal(closed.empty, true);
+  assert.equal(room.hostId, null);
+  room.destroy();
+
+  const lobbyRoom = new Room('ROOM06', {revealDelayMs: 15});
+  const lobbyHost = lobbyRoom.join({name: '大厅房主', kind: 'human'}).player;
+  lobbyRoom.join({name: '大厅Agent', kind: 'agent'});
+  const left = lobbyRoom.disconnect(lobbyHost.id);
+  assert.equal(left.removed, true);
+  assert.equal(left.empty, true);
+  assert.equal(lobbyRoom.hostId, null);
+  lobbyRoom.destroy();
+
+  const agentFirst = new Room('ROOM07', {revealDelayMs: 15});
+  const firstAgent = agentFirst.join({name: '先加入的Agent', kind: 'agent'}).player;
+  assert.equal(agentFirst.hostId, null);
+  const laterHuman = agentFirst.join({name: '后加入的人类', kind: 'human'}).player;
+  assert.equal(agentFirst.hostId, laterHuman.id);
+  assert.notEqual(agentFirst.hostId, firstAgent.id);
+  agentFirst.destroy();
+});
+
 test('房间：准备阶段超时会跳过本题，房主也可在准备阶段直接跳过', async () => {
   const timeoutRoom = new Room('ROOM03', {revealDelayMs: 15, prepareTimeoutMs: 20});
   const host = timeoutRoom.join({name: '甲'}).player;
@@ -384,6 +422,47 @@ test('服务器：WebSocket 建房、双人游戏、绘图广播与猜词', asyn
   assert.equal(error.code, 'NOT_HOST');
 
   await Promise.all([host.close(), guest.close()]);
+});
+
+test('服务器：Agent 不能创建房间；无人类时删除房间并通知 Agent', async t => {
+  const app = createMultiplayerServer({revealDelayMs: 20, logger: {error() {}, warn() {}, log() {}}});
+  const address = await app.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+  const wsUrl = `ws://127.0.0.1:${address.port}/ws`;
+
+  const agentCreator = connectClient(wsUrl);
+  await agentCreator.opened;
+  agentCreator.send({type: 'join', reqId: 1, name: 'Agent', kind: 'agent'});
+  const createError = await agentCreator.waitFor('error', msg => msg.reqId === 1);
+  assert.equal(createError.code, 'ROOM_REQUIRED');
+  assert.equal(app.rooms.size, 0);
+  await agentCreator.close();
+
+  const host = connectClient(wsUrl);
+  const agent = connectClient(wsUrl);
+  await Promise.all([host.opened, agent.opened]);
+
+  host.send({type: 'join', reqId: 1, name: '房主', kind: 'human'});
+  const welcome = await host.waitFor('welcome');
+  const code = welcome.state.room.code;
+  agent.send({type: 'join', reqId: 2, roomCode: code, name: 'Agent', kind: 'agent'});
+  const agentWelcome = await agent.waitFor('welcome');
+  assert.equal(agentWelcome.state.you.isHost, false);
+
+  host.send({type: 'start_game', reqId: 3});
+  await host.waitFor('ack', msg => msg.reqId === 3);
+  await host.waitFor('state', state => state.room.phase === 'preparing');
+
+  const agentClosed = new Promise(resolve => {
+    agent.ws.once('close', closeCode => resolve(closeCode));
+  });
+  await host.close();
+  const closedMessage = await agent.waitFor('error', msg => msg.code === 'ROOM_CLOSED');
+  assert.match(closedMessage.message, /没有人类玩家/);
+  assert.equal(app.rooms.has(code), false);
+  assert.equal(await agentClosed, 4004);
 });
 
 test('服务器：Host 与 Origin 白名单', async t => {

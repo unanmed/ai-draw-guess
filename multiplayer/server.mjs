@@ -248,6 +248,25 @@ export function createMultiplayerServer({
     }
   }
 
+  function removeRoom(room, reason = '房间已关闭。') {
+    if (!room || rooms.get(room.code) !== room) return;
+    rooms.delete(room.code);
+    for (const [key, socket] of [...connections.entries()]) {
+      if (socket.roomCode !== room.code) continue;
+      connections.delete(key);
+      socket.roomCode = null;
+      socket.playerId = null;
+      socket.joined = false;
+      send(socket, {type: 'error', code: 'ROOM_CLOSED', message: reason});
+      try {
+        socket.close(4004, 'room closed');
+      } catch {
+        // ignore
+      }
+    }
+    room.destroy();
+  }
+
   function sendError(ws, reqId, error) {
     const isErrorLike = error instanceof Error;
     send(ws, {
@@ -269,6 +288,7 @@ export function createMultiplayerServer({
       if (!room) throw fail('ROOM_NOT_FOUND', '房间不存在，请检查房间码。');
     } else {
       if (msg.token) throw fail('ROOM_REQUIRED', '重连需要提供房间码。');
+      if (msg.kind === 'agent') throw fail('ROOM_REQUIRED', 'Agent 需要提供房间码，不能创建房间。');
       const code = newRoomCode(rooms);
       room = new Room(code, {
         maxPlayers: Number.isFinite(maxPlayers) ? maxPlayers : 8,
@@ -436,10 +456,7 @@ export function createMultiplayerServer({
       const room = rooms.get(roomCode);
       if (!room) return;
       const {empty} = room.disconnect(playerId);
-      if (empty) {
-        rooms.delete(roomCode);
-        room.destroy();
-      }
+      if (empty) removeRoom(room, '房间已没有人类玩家，房间已关闭。');
     });
 
     ws.on('error', () => {
@@ -468,8 +485,7 @@ export function createMultiplayerServer({
     for (const [code, room] of rooms) {
       const allDisconnected = [...room.players.values()].every(player => !player.connected);
       if (allDisconnected && now - room.lastActivity > roomTtlMs) {
-        rooms.delete(code);
-        room.destroy();
+        removeRoom(room, '房间长时间无人，已关闭。');
       }
     }
   }, 60_000);

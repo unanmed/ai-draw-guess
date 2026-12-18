@@ -302,6 +302,10 @@ function handleMessage(msg) {
       handleGuessEvent(msg);
       return;
     case 'error':
+      if (msg.code === 'ROOM_CLOSED') {
+        failToJoin(msg.message || '房间已关闭。');
+        return;
+      }
       if (!joined) {
         if (msg.code === 'INVALID_TOKEN' && lastJoinAttempt?.token) {
           const {code, name, isReconnect} = lastJoinAttempt;
