@@ -67,11 +67,12 @@
             <label class="tool">粗细 <input id="widthInput" type="range" min="1" max="45" value="6"><span id="widthLabel">6</span></label>
             <button id="undoButton" type="button" class="small secondary">撤销</button>
             <button id="clearButton" type="button" class="small secondary">清空</button>
-            <span class="tool-hint">你正在作画，画面会实时同步给其他玩家</span>
+            <button id="relayDrawSubmitButton" type="button" hidden>画好了，交卷</button>
+            <span id="drawToolHint" class="tool-hint">你正在作画，画面会实时同步给其他玩家</span>
           </div>
 
           <div id="finishedPanel" class="panel finished-panel" hidden>
-            <h2>本局最终排名</h2>
+            <h2 id="finishedTitle">本局最终排名</h2>
             <div id="finalRanking"></div>
           </div>
 
@@ -79,15 +80,29 @@
             <h2 id="lobbyTitle">房间大厅</h2>
             <p id="lobbyHint" class="muted"></p>
             <div id="settingsView" class="settings-grid">
-              <label class="field">
+              <label class="field" id="modeField">
+                <span>玩法</span>
+                <select id="modeSelect">
+                  <option value="classic">经典轮流画猜</option>
+                  <option value="relay">传画接龙</option>
+                </select>
+              </label>
+              <label class="field" id="relaySourceField">
+                <span>接龙起始词</span>
+                <select id="relaySourceSelect">
+                  <option value="random">题库随机抽</option>
+                  <option value="custom">所有人先想一个词</option>
+                </select>
+              </label>
+              <label class="field" id="categoryField">
                 <span>分类</span>
                 <select id="categorySelect"></select>
               </label>
-              <label class="field">
+              <label class="field" id="levelField">
                 <span>难度</span>
                 <select id="levelSelect"></select>
               </label>
-              <label class="field">
+              <label class="field" id="roundsField">
                 <span>每人轮数</span>
                 <select id="roundsSelect">
                   <option value="1">1 轮</option>
@@ -97,7 +112,7 @@
                   <option value="5">5 轮</option>
                 </select>
               </label>
-              <label class="field">
+              <label class="field" id="turnSecondsField">
                 <span>每轮时间</span>
                 <select id="turnSecondsSelect">
                   <option value="30">30 秒</option>
@@ -122,6 +137,10 @@
           <section class="panel chat-panel">
             <h2>猜测与消息</h2>
             <div id="messages" class="messages" aria-live="polite"></div>
+            <form id="wordForm" class="guess-form" hidden>
+              <input id="wordInput" maxlength="16" placeholder="想一个有画面感的起始词（2–16 字）" autocomplete="off">
+              <button type="submit" id="wordButton">提交</button>
+            </form>
             <form id="guessForm" class="guess-form">
               <input id="guessInput" maxlength="80" placeholder="输入你的猜测…" autocomplete="off">
               <button type="submit" id="guessButton">猜</button>

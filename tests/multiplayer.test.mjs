@@ -27,6 +27,8 @@ function makeRoom(options = {}) {
 test('房间：设置校验与房主权限', () => {
   assert.deepEqual(validateSettings({}, DEFAULT_SETTINGS), DEFAULT_SETTINGS);
   assert.deepEqual(validateSettings({category: '成语', level: 'challenge', rounds: 3, turnSeconds: 120}), {
+    mode: 'classic',
+    relaySource: 'random',
     category: '成语',
     level: 'challenge',
     rounds: 3,
@@ -34,6 +36,8 @@ test('房间：设置校验与房主权限', () => {
   });
   assert.equal(validateSettings({category: '动物'}, {category: '成语', level: 'challenge', rounds: 1, turnSeconds: 90}).level, 'easy');
   assert.throws(() => validateSettings({category: '不存在'}), /分类/);
+  assert.throws(() => validateSettings({mode: 'unknown'}), /玩法/);
+  assert.throws(() => validateSettings({relaySource: 'unknown'}), /来源/);
   assert.throws(() => validateSettings({level: 'bad'}), /难度/);
   assert.throws(() => validateSettings({rounds: 0}), /轮数/);
   assert.throws(() => validateSettings({rounds: 6}), /轮数/);
@@ -47,6 +51,8 @@ test('房间：设置校验与房主权限', () => {
   assert.throws(() => room.updateSettings(guest.id, {rounds: 2}), /房主/);
   assert.throws(() => room.start(guest.id), /房主/);
   assert.deepEqual(room.updateSettings(host.id, {category: '成语', level: 'normal', rounds: 2, turnSeconds: 60}), {
+    mode: 'classic',
+    relaySource: 'random',
     category: '成语',
     level: 'normal',
     rounds: 2,
@@ -216,6 +222,184 @@ test('房间：房主只传给连接中的人类，Agent 永远不会成为房�
   assert.equal(agentFirst.hostId, laterHuman.id);
   assert.notEqual(agentFirst.hostId, firstAgent.id);
   agentFirst.destroy();
+});
+
+test('房间：传画接龙随机起始词，N 棒全员循环，画猜交替，完成前不泄露其他链', async () => {
+  const room = new Room('RELAY1', {relayAdvanceDelayMs: 10});
+  const host = room.join({name: '甲', kind: 'human'}).player;
+  const human2 = room.join({name: '乙', kind: 'human'}).player;
+  const agent = room.join({name: 'Agent', kind: 'agent'}).player;
+  const players = [host, human2, agent];
+  room.updateSettings(host.id, {mode: 'relay', relaySource: 'random', category: '成语', level: 'easy'});
+  room.start(host.id);
+  assert.equal(room.phase, 'relay');
+  assert.equal(room.mode, 'relay');
+  assert.equal(room.relay.totalStages, 3);
+  assert.equal(room.relay.stage, 0);
+
+  const initial = players.map(player => room.snapshotFor(player.id));
+  const words = initial.map(state => state.relay.myTask.input.text);
+  assert.equal(new Set(words).size, 3);
+  for (const state of initial) {
+    assert.equal(state.room.phase, 'relay');
+    assert.equal(state.room.mode, 'relay');
+    assert.equal(state.relay.stage, 0);
+    assert.equal(state.relay.totalStages, 3);
+    assert.equal(state.relay.kind, 'draw');
+    assert.equal(state.relay.myTask.kind, 'draw');
+    assert.equal(state.relay.myTask.status, 'waiting');
+    assert.equal(state.turn, null);
+    assert.equal(state.result, null);
+    assert.equal('chains' in state.relay, false);
+    assert.equal(state.relay.chains, undefined);
+    const mine = state.relay.myTask.input.text;
+    for (const other of words) if (other !== mine) {
+      assert.equal(JSON.stringify(state).includes(other), false);
+    }
+  }
+  assert.throws(() => room.submitGuess(host.id, '不该能猜'), /猜词/);
+  assert.throws(() => room.submitDrawing(host.id, []), /空白画面/);
+
+  const shapesByPlayer = new Map(players.map((player, index) => [player.id, [
+    {type: 'rect', x: 40 + index * 20, y: 60, w: 120, h: 90, color: '#202633', fill: '#ffd54a', width: 5}
+  ]]));
+  for (const player of players) {
+    const result = room.submitDrawing(player.id, shapesByPlayer.get(player.id));
+    assert.equal(result.relay, true);
+    assert.equal(result.status, 'submitted');
+  }
+  assert.equal(room.phase, 'relay');
+  await delay(25);
+  assert.equal(room.relay.stage, 1);
+  assert.equal(room.relay.kind, 'guess');
+
+  // 第 2 棒：每人拿到自己所在链上一棒的画，没有原题
+  for (const player of players) {
+    const state = room.snapshotFor(player.id);
+    assert.equal(state.relay.myTask.kind, 'guess');
+    assert.equal(state.relay.myTask.status, 'waiting');
+    assert.ok(Array.isArray(state.relay.myTask.input.shapes));
+    const chain = room.relay.chains.find(item => item.route[1] === player.id);
+    assert.deepEqual(state.relay.myTask.input.shapes, shapesByPlayer.get(chain.route[0]));
+    assert.equal(JSON.stringify(state).includes(chain.answer), false);
+  }
+  const guessByPlayer = new Map(players.map((player, index) => [player.id, `猜测词${index}`]));
+  for (const player of players) {
+    const result = room.submitGuess(player.id, guessByPlayer.get(player.id));
+    assert.equal(result.relay, true);
+    assert.equal(result.status, 'submitted');
+    assert.equal(result.text, guessByPlayer.get(player.id));
+  }
+  await delay(25);
+  assert.equal(room.relay.stage, 2);
+  assert.equal(room.relay.kind, 'draw');
+
+  // 第 3 棒：每人拿到自己所在链第 2 棒的猜词原样传递
+  for (const player of players) {
+    const state = room.snapshotFor(player.id);
+    assert.equal(state.relay.myTask.kind, 'draw');
+    const chain = room.relay.chains.find(item => item.route[2] === player.id);
+    assert.equal(state.relay.myTask.input.text, guessByPlayer.get(chain.route[1]));
+  }
+  for (const player of players) {
+    room.submitDrawing(player.id, shapesByPlayer.get(player.id));
+  }
+  await delay(25);
+  assert.equal(room.phase, 'finished');
+  const finalState = room.snapshotFor(host.id);
+  assert.equal(finalState.relay.chains.length, 3);
+  for (const chain of finalState.relay.chains) {
+    assert.equal(chain.steps.length, 3);
+    assert.equal(chain.steps[0].kind, 'draw');
+    assert.equal(chain.steps[0].shapes.length, 1);
+    assert.equal(chain.steps[1].kind, 'guess');
+    assert.ok(guessByPlayer.has(chain.steps[1].playerId));
+    assert.equal(chain.steps[1].text, guessByPlayer.get(chain.steps[1].playerId));
+    assert.equal(chain.steps[2].kind, 'draw');
+    assert.equal(chain.route.length, 3);
+    assert.ok(words.includes(chain.answer));
+  }
+  for (const player of players) assert.equal(room.players.get(player.id).score, 0);
+  room.destroy();
+});
+
+test('房间：传画接龙自定义起始词——想词不计入棒次、提交期间保密、打乱分配', () => {
+  const room = new Room('RELAY2', {relayAdvanceDelayMs: 10});
+  const host = room.join({name: '甲', kind: 'human'}).player;
+  const human2 = room.join({name: '乙', kind: 'human'}).player;
+  const agent = room.join({name: 'Agent', kind: 'agent'}).player;
+  room.updateSettings(host.id, {mode: 'relay', relaySource: 'custom', category: '成语', level: 'easy'});
+  room.start(host.id);
+  assert.equal(room.phase, 'relay-word');
+  assert.equal(room.snapshotFor(host.id).relay.totalStages, 3);
+  assert.deepEqual(room.snapshotFor(host.id).relay.wordPhase, {
+    submittedCount: 0,
+    total: 3,
+    youSubmitted: false,
+    yourWord: null
+  });
+  assert.throws(() => room.submitWord(host.id, ''), /起始词/);
+  assert.throws(() => room.submitWord(host.id, '一二三四五六七八九十一二三四五六七'), /起始词/);
+
+  room.submitWord(host.id, '会飞的鲸鱼');
+  assert.equal(room.snapshotFor(host.id).relay.wordPhase.youSubmitted, true);
+  assert.equal(room.snapshotFor(host.id).relay.wordPhase.yourWord, '会飞的鲸鱼');
+  assert.equal(room.phase, 'relay-word');
+  const otherSnapshot = room.snapshotFor(human2.id);
+  assert.equal(otherSnapshot.relay.wordPhase.youSubmitted, false);
+  assert.equal(otherSnapshot.relay.wordPhase.yourWord, null);
+  assert.equal(JSON.stringify(otherSnapshot).includes('会飞的鲸鱼'), false);
+
+  room.submitWord(human2.id, '宇航员钓鱼');
+  assert.equal(room.snapshotFor(agent.id).relay.wordPhase.submittedCount, 2);
+  const hostState = room.snapshotFor(host.id);
+  assert.equal(hostState.relay.wordPhase.yourWord, '会飞的鲸鱼');
+  assert.equal(JSON.stringify(hostState).includes('宇航员钓鱼'), false);
+
+  room.submitWord(agent.id, '雨夜便利店');
+  assert.equal(room.phase, 'relay');
+  // 想词阶段不算棒次：3 人只有 3 棒
+  assert.equal(room.relay.totalStages, 3);
+  assert.equal(room.relay.stage, 0);
+  assert.equal(room.relay.chains.length, 3);
+  const answers = room.relay.chains.map(chain => chain.answer).sort();
+  assert.deepEqual(answers, ['会飞的鲸鱼', '宇航员钓鱼', '雨夜便利店'].sort());
+  room.destroy();
+});
+
+test('房间：传画接龙房主随机补全起始词、跳过未交卷与空链传播', async () => {
+  const fillRoom = new Room('RELAY3', {relayAdvanceDelayMs: 10});
+  const host = fillRoom.join({name: '甲', kind: 'human'}).player;
+  const guest = fillRoom.join({name: '乙', kind: 'human'}).player;
+  fillRoom.join({name: 'Agent', kind: 'agent'});
+  fillRoom.updateSettings(host.id, {mode: 'relay', relaySource: 'custom', category: '动物', level: 'easy'});
+  fillRoom.start(host.id);
+  fillRoom.submitWord(host.id, '猫在弹钢琴');
+  const skippedWord = fillRoom.hostSkip(host.id);
+  assert.equal(skippedWord.reason, 'relay_words_filled');
+  assert.equal(fillRoom.phase, 'relay');
+  assert.equal(fillRoom.relay.totalStages, 3);
+  assert.equal(fillRoom.relay.chains.length, 3);
+  assert.ok(fillRoom.relay.chains.some(chain => chain.answer === '猫在弹钢琴'));
+  const randomFilled = fillRoom.relay.chains.filter(chain => chain.answer !== '猫在弹钢琴');
+  assert.equal(randomFilled.length, 2);
+  assert.ok(randomFilled.every(chain => typeof chain.answer === 'string' && chain.answer.length > 0));
+
+  // 跳过当前棒：未交卷全部留空，进入下一棒；空链后续任务自动留空
+  const stageSkip = fillRoom.hostSkip(host.id);
+  assert.equal(stageSkip.reason, 'relay_stage_skipped');
+  assert.equal(fillRoom.phase, 'relay');
+  assert.equal(fillRoom.relay.stage, 1);
+  assert.ok([...fillRoom.relay.tasks.values()].every(task => task.status === 'skipped'));
+  await delay(25);
+  assert.equal(fillRoom.relay.stage, 2);
+  assert.ok([...fillRoom.relay.tasks.values()].every(task => task.status === 'skipped'));
+  await delay(25);
+  assert.equal(fillRoom.phase, 'finished');
+  const finalState = fillRoom.snapshotFor(guest.id);
+  assert.equal(finalState.relay.chains.length, 3);
+  assert.ok(finalState.relay.chains.every(chain => chain.steps.every(step => step.skipped)));
+  fillRoom.destroy();
 });
 
 test('房间：准备阶段超时会跳过本题，房主也可在准备阶段直接跳过', async () => {

@@ -62,6 +62,8 @@ export function createMultiplayerServer({
   roomTtlMs = Number(process.env.ROOM_TTL_MS ?? 30 * 60 * 1000),
   prepareTimeoutMs = Number(process.env.PREPARE_TIMEOUT_MS ?? 120000),
   banterTimeoutMs = Number(process.env.BANTER_TIMEOUT_MS ?? 90000),
+  relayAdvanceDelayMs = Number(process.env.RELAY_ADVANCE_DELAY_MS ?? 1200),
+  relayStageTimeoutMs = Number(process.env.RELAY_STAGE_TIMEOUT_MS ?? 0),
   heartbeatMs = Number(process.env.HEARTBEAT_MS ?? 20000),
   staleMs = Number(process.env.STALE_MS ?? 65000),
   tlsCert = process.env.TLS_CERT || '',
@@ -312,6 +314,8 @@ export function createMultiplayerServer({
         revealDelayMs: Number.isFinite(revealDelayMs) ? revealDelayMs : 4000,
         prepareTimeoutMs: Number.isFinite(prepareTimeoutMs) ? prepareTimeoutMs : 120000,
         banterTimeoutMs: Number.isFinite(banterTimeoutMs) ? banterTimeoutMs : 90000,
+        relayAdvanceDelayMs: Number.isFinite(relayAdvanceDelayMs) ? relayAdvanceDelayMs : 1200,
+        relayStageTimeoutMs: Number.isFinite(relayStageTimeoutMs) ? relayStageTimeoutMs : 0,
         onChange: changedRoom => broadcastState(changedRoom)
       });
       rooms.set(code, room);
@@ -389,14 +393,27 @@ export function createMultiplayerServer({
         send(ws, {type: 'ack', reqId, ok: true, ...result});
         return;
       }
+      case 'submit_word': {
+        const result = room.submitWord(playerId, msg.word);
+        send(ws, {type: 'ack', reqId, ok: true, ...result});
+        return;
+      }
       case 'submit_drawing': {
         const result = room.submitDrawing(playerId, msg.shapes);
+        if (result.relay) {
+          send(ws, {type: 'ack', reqId, ok: true, relay: true, status: result.status, kind: result.kind});
+          return;
+        }
         if (result.changed) broadcastDrawing(room, result.shapes, result.revision);
         send(ws, {type: 'ack', reqId, ok: true, changed: result.changed, revision: result.revision});
         return;
       }
       case 'submit_guess': {
         const result = room.submitGuess(playerId, msg.text);
+        if (result.relay) {
+          send(ws, {type: 'ack', reqId, ok: true, relay: true, status: result.status, kind: result.kind, text: result.text});
+          return;
+        }
         if (!result.correct) {
           broadcastGuess(room, result.message);
           send(ws, {type: 'ack', reqId, ok: true, correct: false, text: result.text});

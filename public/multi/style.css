@@ -255,6 +255,46 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .rank-row .rank-name { flex: 1; font-weight: 650; }
 .rank-row .rank-score { font-weight: 800; font-variant-numeric: tabular-nums; }
 
+#banterButton { padding: 8px 14px; }
+.word-form-note { color: var(--muted); font-size: 0.8rem; }
+
+/* Relay results */
+.relay-chain-card {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+.relay-chain-card summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  flex-wrap: wrap;
+  font-weight: 700;
+}
+.relay-chain-meta { color: var(--muted); font-weight: 500; font-size: 0.84rem; }
+.relay-route { margin: 10px 0 4px; color: var(--muted); font-size: 0.82rem; }
+.relay-steps { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; }
+.relay-step {
+  background: #faf6ed;
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.relay-step-skipped { opacity: 0.7; }
+.relay-step-head { font-size: 0.82rem; color: var(--muted); font-weight: 650; margin-bottom: 5px; }
+.relay-step-text { font-weight: 700; color: var(--ink); word-break: break-word; }
+.relay-step-canvas {
+  display: block;
+  width: min(100%, 280px);
+  height: auto;
+  aspect-ratio: 1000 / 650;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+}
+
 .players-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 7px; }
 .player-row {
   display: flex;

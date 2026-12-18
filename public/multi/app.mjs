@@ -29,12 +29,23 @@ const els = {
   widthLabel: $('widthLabel'),
   undoButton: $('undoButton'),
   clearButton: $('clearButton'),
+  relayDrawSubmitButton: $('relayDrawSubmitButton'),
+  drawToolHint: $('drawToolHint'),
   finishedPanel: $('finishedPanel'),
+  finishedTitle: $('finishedTitle'),
   finalRanking: $('finalRanking'),
   lobbyPanel: $('lobbyPanel'),
   lobbyTitle: $('lobbyTitle'),
   lobbyHint: $('lobbyHint'),
   settingsView: $('settingsView'),
+  modeField: $('modeField'),
+  relaySourceField: $('relaySourceField'),
+  categoryField: $('categoryField'),
+  levelField: $('levelField'),
+  roundsField: $('roundsField'),
+  turnSecondsField: $('turnSecondsField'),
+  modeSelect: $('modeSelect'),
+  relaySourceSelect: $('relaySourceSelect'),
   categorySelect: $('categorySelect'),
   levelSelect: $('levelSelect'),
   roundsSelect: $('roundsSelect'),
@@ -42,6 +53,9 @@ const els = {
   startButton: $('startButton'),
   playersList: $('playersList'),
   messages: $('messages'),
+  wordForm: $('wordForm'),
+  wordInput: $('wordInput'),
+  wordButton: $('wordButton'),
   guessForm: $('guessForm'),
   guessInput: $('guessInput'),
   guessButton: $('guessButton'),
@@ -85,6 +99,7 @@ let localShapes = [];
 let currentShape = null;
 let pointer = null;
 let activeTurnKey = null;
+let activeRelayKey = null;
 let lastInputTurnKey = null;
 let lastSentAt = 0;
 let sendTimer = null;
@@ -341,32 +356,65 @@ function handleMessage(msg) {
   }
 }
 
+function isRelayMode() {
+  return Boolean(state && state.room.mode === 'relay');
+}
+
 function applyState(rawState, {forceSync = false} = {}) {
   if (!rawState) return;
   state = rawState;
   clockOffset = state.serverNow - Date.now();
   const phase = state.room.phase;
-  const turnKey = (phase === 'drawing' || phase === 'reveal')
-    ? `${state.room.turnIndex}:${state.room.round}:${state.turn?.drawerId}`
-    : null;
-  const isLocalDrawer = phase === 'drawing' && state.turn?.drawerId === state.you.id;
 
-  if (turnKey !== activeTurnKey || !isLocalDrawer || forceSync) {
-    localShapes = structuredClone(state.drawing?.shapes || []);
-    currentShape = null;
-    pointer = null;
-  }
-  const turnChanged = turnKey !== activeTurnKey;
-  activeTurnKey = turnKey;
+  if (isRelayMode()) {
+    activeTurnKey = null;
+    if (phase === 'relay') {
+      const task = state.relay?.myTask;
+      const relayKey = `${state.room.code}:${state.relay?.stage}:${task?.kind || 'none'}`;
+      if (relayKey !== activeRelayKey || forceSync) {
+        const keyChanged = relayKey !== activeRelayKey;
+        activeRelayKey = relayKey;
+        currentShape = null;
+        pointer = null;
+        localShapes = task?.kind === 'guess' ? structuredClone(task.input?.shapes || []) : [];
+        if (keyChanged || lastInputTurnKey !== relayKey) {
+          lastInputTurnKey = relayKey;
+          els.guessInput.value = '';
+        }
+      }
+    } else {
+      activeRelayKey = null;
+      localShapes = [];
+      currentShape = null;
+      pointer = null;
+      if (phase !== 'relay-word') els.wordInput.value = '';
+    }
+  } else {
+    activeRelayKey = null;
+    const turnKey = (phase === 'drawing' || phase === 'reveal')
+      ? `${state.room.turnIndex}:${state.room.round}:${state.turn?.drawerId}`
+      : null;
+    const isLocalDrawer = phase === 'drawing' && state.turn?.drawerId === state.you.id;
 
-  if (turnKey !== lastInputTurnKey) {
-    lastInputTurnKey = turnKey;
-    els.guessInput.value = '';
+    if (turnKey !== activeTurnKey || !isLocalDrawer || forceSync) {
+      localShapes = structuredClone(state.drawing?.shapes || []);
+      currentShape = null;
+      pointer = null;
+    }
+    const turnChanged = turnKey !== activeTurnKey;
+    activeTurnKey = turnKey;
+
+    if (turnKey !== lastInputTurnKey) {
+      lastInputTurnKey = turnKey;
+      els.guessInput.value = '';
+    }
+    if (turnChanged) {
+      els.guessInput.value = '';
+      els.guessHint.textContent = '';
+    }
+    if (phase !== 'relay-word') els.wordInput.value = '';
   }
-  if (turnChanged) {
-    els.guessInput.value = '';
-    els.guessHint.textContent = '';
-  }
+
   if (state.room.phase !== 'banter' && !(state.room.phase === 'drawing' && state.you?.solved)) {
     els.banterInput.value = '';
   }
@@ -420,9 +468,15 @@ function handleSolvedGuessEvent(msg) {
 }
 
 function canDraw() {
+  if (!state || !joined) return false;
+  if (isRelayMode()) {
+    return Boolean(
+      state.room.phase === 'relay' &&
+      state.relay?.myTask?.kind === 'draw' &&
+      state.relay.myTask.status === 'waiting'
+    );
+  }
   return Boolean(
-    state &&
-    joined &&
     state.room.phase === 'drawing' &&
     state.turn &&
     state.turn.drawerId === state.you.id
@@ -449,6 +503,13 @@ function renderBanner() {
   let html = '';
   if (phase === 'lobby') {
     html = `<strong>等待开始</strong><span class="meta">房间里有 ${state.players.length} 名玩家</span>`;
+  } else if (phase === 'relay-word') {
+    const wordPhase = state.relay?.wordPhase;
+    html = `<strong>传画接龙 · 想起始词</strong><span class="meta">每位玩家提交一个起始词（不计入棒次）· 已提交 ${wordPhase?.submittedCount ?? 0}/${wordPhase?.total ?? state.players.length}</span>`;
+  } else if (phase === 'relay') {
+    const relay = state.relay || {};
+    const kindText = relay.kind === 'draw' ? '全员画图' : '全员猜词';
+    html = `<strong>传画接龙 · 第 ${(relay.stage ?? 0) + 1}/${relay.totalStages} 棒</strong><span class="meta">${kindText} · 已交卷 ${relay.doneCount ?? 0}/${relay.totalTasks ?? state.players.length}</span>`;
   } else if (phase === 'preparing') {
     const turn = state.turn;
     const isDrawer = turn.drawerId === state.you.id;
@@ -494,7 +555,11 @@ function renderBanner() {
     }
     html = `<strong>本轮结束</strong><span class="meta">${extra}</span><span id="timerText" class="timer"></span>`;
   } else if (phase === 'finished') {
-    html = `<strong>本局结束</strong><span class="meta">最终排名已更新</span>`;
+    if (state.relay?.chains) {
+      html = `<strong>传画接龙完成</strong><span class="meta">共 ${state.relay.totalStages} 棒 · ${state.relay.chains.length} 条接龙链</span>`;
+    } else {
+      html = `<strong>本局结束</strong><span class="meta">最终排名已更新</span>`;
+    }
   }
   els.banner.innerHTML = html;
 }
@@ -564,6 +629,8 @@ function initSettingsControls() {
   if (settingsInitialized) return;
   settingsInitialized = true;
   populateCategories();
+  els.modeSelect.addEventListener('change', sendSettings);
+  els.relaySourceSelect.addEventListener('change', sendSettings);
   els.categorySelect.addEventListener('change', () => {
     populateLevels(els.categorySelect.value, 'easy');
     sendSettings();
@@ -578,6 +645,8 @@ function sendSettings() {
   send({
     type: 'update_settings',
     settings: {
+      mode: els.modeSelect.value,
+      relaySource: els.relaySourceSelect.value,
       category: els.categorySelect.value,
       level: els.levelSelect.value,
       rounds: Number(els.roundsSelect.value),
@@ -590,37 +659,95 @@ function renderSettingsUI() {
   const phase = state.room.phase;
   const canEdit = state.you.isHost && (phase === 'lobby' || phase === 'finished');
   const settings = state.room.settings;
+  els.modeSelect.value = settings.mode;
+  els.relaySourceSelect.value = settings.relaySource;
   els.categorySelect.value = settings.category;
   populateLevels(settings.category, settings.level);
   els.levelSelect.value = settings.level;
   els.roundsSelect.value = String(settings.rounds);
   els.turnSecondsSelect.value = String(settings.turnSeconds);
-  for (const control of [els.categorySelect, els.levelSelect, els.roundsSelect, els.turnSecondsSelect]) {
+
+  const relay = settings.mode === 'relay';
+  const custom = relay && settings.relaySource === 'custom';
+  els.relaySourceField.hidden = !relay;
+  els.categoryField.hidden = custom;
+  els.levelField.hidden = custom;
+  els.roundsField.hidden = relay;
+  els.turnSecondsField.hidden = relay;
+
+  for (const control of [
+    els.modeSelect,
+    els.relaySourceSelect,
+    els.categorySelect,
+    els.levelSelect,
+    els.roundsSelect,
+    els.turnSecondsSelect
+  ]) {
     control.disabled = !canEdit;
   }
+}
+
+function renderRelayResults() {
+  const chains = state.relay?.chains || [];
+  els.finalRanking.innerHTML = chains.map((chain, chainIndex) => `
+    <details class="relay-chain-card" ${chainIndex === 0 ? 'open' : ''}>
+      <summary>
+        <strong>${esc(chain.ownerName)} 的接龙</strong>
+        <span class="relay-chain-meta">原题：${esc(chain.answer)} · ${chain.steps.filter(Boolean).length} 棒</span>
+      </summary>
+      <div class="relay-route">传递顺序：${chain.route.map(player => esc(player.name)).join(' → ')}</div>
+      <ol class="relay-steps">
+        ${chain.steps.map((step, stepIndex) => {
+          if (!step) return `<li class="relay-step"><div class="relay-step-head">第 ${stepIndex + 1} 棒：未完成</div></li>`;
+          const head = `<div class="relay-step-head"><span>第 ${step.position + 1} 棒 · ${step.kind === 'draw' ? '画图' : '猜词'} · ${esc(step.playerName)}</span></div>`;
+          if (step.skipped) return `<li class="relay-step relay-step-skipped">${head}<div class="muted">留空${step.skipReason ? `：${esc(step.skipReason)}` : ''}</div></li>`;
+          if (step.kind === 'guess') return `<li class="relay-step">${head}<div class="relay-step-text">${esc(step.text)}</div></li>`;
+          return `<li class="relay-step">${head}<canvas class="relay-step-canvas" width="280" height="182" data-relay-chain="${chainIndex}" data-relay-step="${stepIndex}"></canvas></li>`;
+        }).join('')}
+      </ol>
+    </details>
+  `).join('');
+  els.finalRanking.querySelectorAll('canvas[data-relay-chain]').forEach(canvas => {
+    const chainIndex = Number(canvas.dataset.relayChain);
+    const stepIndex = Number(canvas.dataset.relayStep);
+    const step = state.relay.chains[chainIndex]?.steps[stepIndex];
+    if (step?.shapes) paint(canvas, step.shapes);
+  });
 }
 
 function renderLobbyAndFinished() {
   const phase = state.room.phase;
   const isHost = state.you.isHost;
   const connectedCount = state.players.filter(player => player.connected).length;
+  const relayFinished = phase === 'finished' && Boolean(state.relay?.chains);
   const showLobby = phase === 'lobby' || phase === 'finished';
   els.lobbyPanel.hidden = !showLobby;
   els.finishedPanel.hidden = phase !== 'finished';
-  els.hostControls.hidden = !(isHost && (phase === 'drawing' || phase === 'preparing' || phase === 'banter'));
+  els.canvasWrap.hidden = relayFinished;
+  els.hostControls.hidden = !(isHost && ['drawing', 'preparing', 'banter', 'relay-word', 'relay'].includes(phase));
   els.readyControls.hidden = !(phase === 'preparing' && state.turn?.drawerId === state.you.id);
-  els.skipButton.textContent = phase === 'banter' ? '结束斗嘴' : '跳过本轮';
+  els.skipButton.textContent = phase === 'banter'
+    ? '结束斗嘴'
+    : phase === 'relay-word'
+      ? '随机补全并开始'
+      : phase === 'relay'
+        ? '跳过未交卷'
+        : '跳过本轮';
 
   if (showLobby) {
     els.lobbyTitle.textContent = phase === 'finished' ? '准备下一局' : '房间大厅';
     if (phase === 'finished') {
       els.lobbyHint.textContent = isHost
-        ? '可以调整题库和轮数，然后开始下一局。'
+        ? '可以调整玩法和设置，然后开始下一局。'
         : '等待房主开始下一局。';
     } else if (isHost) {
       els.lobbyHint.textContent = connectedCount < 2
         ? '至少需要 2 名玩家才能开始，邀请朋友或让本地 MCP Agent 加入。'
-        : '设置由房主调整；准备好后点击开始游戏。';
+        : state.room.settings.mode === 'relay'
+          ? state.room.settings.relaySource === 'custom'
+            ? `传画接龙：${connectedCount} 人，共 ${connectedCount} 棒。先收集每人一个起始词，想词不计入棒次。`
+            : `传画接龙：${connectedCount} 人，共 ${connectedCount} 棒；起始词从题库随机抽取。`
+          : '设置由房主调整；准备好后点击开始游戏。';
     } else {
       els.lobbyHint.textContent = '等待房主开始游戏。';
     }
@@ -631,10 +758,16 @@ function renderLobbyAndFinished() {
   }
 
   if (phase === 'finished') {
-    const ranking = [...state.players].sort((a, b) => b.score - a.score);
-    els.finalRanking.innerHTML = ranking.map((player, index) =>
-      `<div class="rank-row"><span class="rank">#${index + 1}</span><span class="rank-name">${esc(player.name)}${player.kind === 'agent' ? ' <span class="badge agent">Agent</span>' : ''}</span><span class="rank-score">${player.score} 分</span></div>`
-    ).join('');
+    if (state.relay?.chains) {
+      els.finishedTitle.textContent = '传画接龙结果';
+      renderRelayResults();
+    } else {
+      els.finishedTitle.textContent = '本局最终排名';
+      const ranking = [...state.players].sort((a, b) => b.score - a.score);
+      els.finalRanking.innerHTML = ranking.map((player, index) =>
+        `<div class="rank-row"><span class="rank">#${index + 1}</span><span class="rank-name">${esc(player.name)}${player.kind === 'agent' ? ' <span class="badge agent">Agent</span>' : ''}</span><span class="rank-score">${player.score} 分</span></div>`
+      ).join('');
+    }
   }
 }
 
@@ -642,6 +775,12 @@ function renderDrawTools() {
   const drawing = canDraw();
   els.drawTools.hidden = !drawing;
   els.board.classList.toggle('can-draw', drawing);
+  const relay = isRelayMode();
+  const task = state.relay?.myTask;
+  els.relayDrawSubmitButton.hidden = !(relay && state.room.phase === 'relay' && task?.kind === 'draw' && task.status === 'waiting');
+  els.drawToolHint.textContent = relay
+    ? '画好后点击“画好了，交卷”；画作不会实时公开，只传给下一棒猜词者'
+    : '你正在作画，画面会实时同步给其他玩家';
   if (!drawing && pointer) {
     pointer = null;
     currentShape = null;
@@ -649,16 +788,38 @@ function renderDrawTools() {
 }
 
 function renderCanvasOverlay() {
-  if (state.room.phase === 'lobby') {
+  const phase = state.room.phase;
+  const relay = isRelayMode();
+  if (phase === 'lobby') {
     els.canvasOverlay.hidden = false;
     els.canvasOverlay.textContent = state.you.isHost && state.players.filter(p => p.connected).length < 2
       ? '把房间链接发给朋友，或让本地 Agent 加入后开始'
       : '等待房主开始游戏';
-  } else if (state.room.phase === 'preparing') {
+  } else if (phase === 'preparing') {
     els.canvasOverlay.hidden = false;
     els.canvasOverlay.textContent = state.turn?.drawerId === state.you.id
       ? '准备好后点击上方“准备好了，开始作画”'
       : `等待 ${state.turn?.drawerName || '画手'} 准备作画…`;
+  } else if (phase === 'relay-word') {
+    els.canvasOverlay.hidden = false;
+    els.canvasOverlay.textContent = '先想一个起始词，提交后自动开始接龙';
+  } else if (phase === 'relay' && relay) {
+    const task = state.relay?.myTask;
+    if (!task) {
+      els.canvasOverlay.hidden = false;
+      els.canvasOverlay.textContent = '本棒没有你的任务，等待下一棒…';
+    } else if (task.kind === 'draw' && task.status === 'submitted') {
+      els.canvasOverlay.hidden = false;
+      els.canvasOverlay.textContent = '已交卷，等待其他人…';
+    } else if (task.kind === 'draw' && task.status === 'skipped') {
+      els.canvasOverlay.hidden = false;
+      els.canvasOverlay.textContent = '这一棒留空，等待下一棒…';
+    } else if (task.kind === 'guess' && task.status === 'skipped') {
+      els.canvasOverlay.hidden = false;
+      els.canvasOverlay.textContent = '这一棒留空，等待下一棒…';
+    } else {
+      els.canvasOverlay.hidden = true;
+    }
   } else {
     els.canvasOverlay.hidden = true;
   }
@@ -666,6 +827,66 @@ function renderCanvasOverlay() {
 
 function renderGuessUI() {
   const phase = state.room.phase;
+
+  if (isRelayMode()) {
+    els.banterForm.hidden = true;
+    els.wordForm.hidden = true;
+    els.guessForm.hidden = true;
+    els.guessButton.textContent = '猜';
+
+    if (phase === 'relay-word') {
+      const wordPhase = state.relay?.wordPhase;
+      const submitted = Boolean(wordPhase?.youSubmitted);
+      els.wordForm.hidden = false;
+      els.wordInput.disabled = submitted;
+      els.wordButton.disabled = submitted;
+      els.wordInput.placeholder = submitted ? '已提交，等待其他人…' : '想一个有画面感的起始词（2–16 字）';
+      els.guessHint.textContent = submitted
+        ? `你已提交「${wordPhase.yourWord || ''}」，等待其他玩家（${wordPhase.submittedCount}/${wordPhase.total}）。全部提交后自动开始第 1 棒。`
+        : '传画接龙：每人想一个起始词（不计入棒次）。发散思维，避免太普通或太抽象；全部提交后自动开始第 1 棒。';
+      return;
+    }
+
+    if (phase === 'relay') {
+      const task = state.relay?.myTask;
+      if (task?.kind === 'guess') {
+        const waiting = task.status === 'waiting';
+        els.guessForm.hidden = false;
+        els.guessInput.disabled = !waiting;
+        els.guessButton.disabled = !waiting;
+        els.guessButton.textContent = '交卷';
+        els.guessInput.placeholder = waiting ? '看图猜一个词，传给下一位画手…' : '已交卷，等待其他人…';
+        els.guessHint.textContent = waiting
+          ? '只看上一棒传来的画猜一个词/短语；不判对错，会原样传给下一位画手。'
+          : task.status === 'submitted'
+            ? '这一棒已交卷，等待其他人…'
+            : '这一棒留空，等待下一棒…';
+      } else {
+        els.guessInput.disabled = true;
+        els.guessButton.disabled = true;
+        els.guessHint.textContent = !task
+          ? '本棒没有你的任务，等待下一棒…'
+          : task.status === 'waiting'
+            ? '在画布上作画，完成后点击画布下方的“画好了，交卷”。画作不会实时公开，会传给下一棒猜词者。'
+            : task.status === 'submitted'
+              ? '你已交卷，等待其他人…'
+              : `这一棒留空${task.skipReason ? `：${task.skipReason}` : ''}`;
+      }
+      return;
+    }
+
+    els.wordInput.disabled = true;
+    els.guessInput.disabled = true;
+    els.guessButton.disabled = true;
+    els.guessInput.placeholder = phase === 'finished' ? '接龙已结束' : '等待房主开始游戏';
+    els.guessHint.textContent = phase === 'finished'
+      ? '接龙已结束，可以查看各条链的结果；等待房主再来一局。'
+      : '传画接龙：至少 2 名玩家后由房主开始。';
+    return;
+  }
+
+  els.wordForm.hidden = true;
+  els.guessButton.textContent = '猜';
   const isDrawer = phase === 'drawing' && state.turn?.drawerId === state.you.id;
   const solved = phase === 'drawing' && Boolean(state.you.solved);
   const showBanter = phase === 'banter' || solved;
@@ -755,6 +976,7 @@ function canvasPoint(event) {
 }
 
 function scheduleDrawingSend() {
+  if (isRelayMode()) return;
   const now = performance.now();
   const wait = Math.max(0, 70 - (now - lastSentAt));
   if (wait <= 0) {
@@ -772,6 +994,7 @@ function sendDrawingNow() {
     clearTimeout(sendTimer);
     sendTimer = null;
   }
+  if (isRelayMode()) return;
   if (!canDraw()) return;
   const shapes = localShapes.slice();
   if (currentShape && currentShape.points.length >= 2) shapes.push(currentShape);
@@ -845,12 +1068,18 @@ function resetRoomUi() {
   els.messages.innerHTML = '';
   els.finalRanking.innerHTML = '';
   els.drawTools.hidden = true;
+  els.relayDrawSubmitButton.hidden = true;
   els.lobbyPanel.hidden = true;
   els.finishedPanel.hidden = true;
   els.readyControls.hidden = true;
   els.hostControls.hidden = true;
+  els.canvasWrap.hidden = false;
   els.canvasOverlay.hidden = true;
   els.board.classList.remove('can-draw');
+  els.wordForm.hidden = true;
+  els.wordInput.value = '';
+  els.wordInput.disabled = true;
+  els.wordButton.disabled = true;
   els.guessInput.value = '';
   els.guessInput.disabled = true;
   els.guessButton.disabled = true;
@@ -922,6 +1151,7 @@ function bindEvents() {
     roomCode = '';
     playerName = '';
     activeTurnKey = null;
+    activeRelayKey = null;
     lastInputTurnKey = null;
     localShapes = [];
     currentShape = null;
@@ -963,9 +1193,38 @@ function bindEvents() {
   });
 
   els.skipButton.addEventListener('click', () => {
-    const banter = state?.room.phase === 'banter';
-    if (!confirm(banter ? '结束斗嘴，进入下一题？' : '跳过本轮并公布答案？')) return;
+    const phase = state?.room.phase;
+    const message = phase === 'banter'
+      ? '结束斗嘴，进入下一题？'
+      : phase === 'relay-word'
+        ? '有玩家还没提交起始词，用题库随机词补全并开始接龙？'
+        : phase === 'relay'
+          ? '跳过未交卷的任务，直接进入下一棒？'
+          : '跳过本轮并公布答案？';
+    if (!confirm(message)) return;
     send({type: 'host_skip'});
+  });
+
+  els.wordForm.addEventListener('submit', event => {
+    event.preventDefault();
+    if (!state || !isRelayMode() || state.room.phase !== 'relay-word') return;
+    if (state.relay?.wordPhase?.youSubmitted) return;
+    const word = els.wordInput.value.trim();
+    if (!word) return;
+    if (send({type: 'submit_word', word})) els.wordInput.value = '';
+  });
+
+  els.relayDrawSubmitButton.addEventListener('click', () => {
+    if (!state || !isRelayMode() || state.room.phase !== 'relay') return;
+    const task = state.relay?.myTask;
+    if (!task || task.kind !== 'draw' || task.status !== 'waiting') return;
+    const shapes = localShapes.slice();
+    if (currentShape && currentShape.points.length >= 2) shapes.push(currentShape);
+    if (!shapes.length) {
+      showToast('先在画布上画几笔再交卷。');
+      return;
+    }
+    send({type: 'submit_drawing', shapes});
   });
 
   els.banterForm.addEventListener('submit', event => {
@@ -995,7 +1254,14 @@ function bindEvents() {
   els.guessForm.addEventListener('submit', event => {
     event.preventDefault();
     if (!state || !joined) return;
-    if (state.room.phase !== 'drawing' || state.turn?.drawerId === state.you.id) return;
+    const relayGuess = isRelayMode() &&
+      state.room.phase === 'relay' &&
+      state.relay?.myTask?.kind === 'guess' &&
+      state.relay.myTask.status === 'waiting';
+    const classicGuess = !isRelayMode() &&
+      state.room.phase === 'drawing' &&
+      state.turn?.drawerId !== state.you.id;
+    if (!relayGuess && !classicGuess) return;
     const text = els.guessInput.value.trim();
     if (!text) return;
     if (send({type: 'submit_guess', text})) els.guessInput.value = '';

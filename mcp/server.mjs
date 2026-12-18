@@ -52,7 +52,14 @@ const INSTRUCTIONS = `你正在通过 MCP 工具参加一场多人你画我猜�
    {"type":"rect","x":100,"y":100,"w":80,"h":90,"color":"#202633","fill":"#ffd54a","width":5}
    最多 450 个图形，每个 line/polygon 最多 1800 个点。不要画文字、字母、数字或拼音。建议 10–35 个简单图形，颜色用十六进制。
 7. 游戏结束后等待房主开始下一局；如果收到 disconnected 事件，等待重连事件即可。
-8. 如果你需要进入另一个房间（例如用户给了新的 6 位房间码），调用 change_room(roomCode) 即可在运行时切换房间，不需要重启 MCP；切换成功后会返回新房间状态摘要，旧房间事件清空。`;
+8. 如果你需要进入另一个房间（例如用户给了新的 6 位房间码），调用 change_room(roomCode) 即可在运行时切换房间，不需要重启 MCP；切换成功后会返回新房间状态摘要，旧房间事件清空。
+9. 传画接龙模式（房间 mode=relay，事件和经典模式不同）：
+   - 若收到 relay_word_start（phase=relay-word）：这是“所有人先想一个起始词”阶段，不计入接龙棒次。调用 submit_word({word}) 发散思维出一个有画面感的起始词/短语：避免最常见最平庸的苹果/太阳/猫/房子，也避免纯抽象画不出、英文/字母/数字/拼音、生僻梗；优先具体的场景、组合、动作或带一点反转想象的事物（如“宇航员钓鱼”“会飞的鲸鱼”“雨夜便利店”“猫在弹钢琴”）。提交后等待其他玩家。
+   - 进入 relay 后，每棒会收到 relay_stage_start。看 state.relay.myTask：
+     * kind=draw 且 status=waiting：state.relay.myTask.input.text 是你收到的词语（起始词或上一位猜的词），用 submit_drawing 提交完整 shapes。接龙画不会实时公开，只传给下一棒猜词者。
+     * kind=guess 且 status=waiting：调用 get_canvas 查看上一棒传来的画（不要寻找原题），用 submit_guess 提交一个词/短语；传画接龙不判对错，猜出的文字原样传给下一位画手。
+     * status=submitted 表示已交卷；status=skipped 表示上一棒留空，本棒无需操作。
+   - 每棒所有玩家各交一次，全部交卷或跳过（或房主跳过未交卷）后自动进入下一棒；全部棒次完成后收到 relay_finish，可调用 get_state 查看所有接龙链结果。`;
 
 const server = new McpServer(
   {name: 'ai-draw-guess-mcp', version: '0.1.0'},
@@ -77,7 +84,7 @@ function errorResult(message) {
 
 server.registerTool('get_state', {
   title: '获取当前游戏状态',
-  description: '返回当前房间阶段、你的身份、玩家分数、当前回合信息（如果你是本轮画手，会包含 turn.word 秘密词语）、斗嘴状态、最近消息和下一步提示。这是摘要，不含完整画布笔画；需要看图请用 get_canvas。',
+  description: '返回当前房间阶段、玩法模式、你的身份、玩家分数，以及经典回合信息（含 turn.word）或传画接龙任务/起始词状态、最近消息和下一步提示。这是摘要，不含完整画布笔画；需要看图请用 get_canvas。',
   inputSchema: {}
 }, async () => {
   try {
@@ -93,7 +100,7 @@ server.registerTool('get_state', {
 
 server.registerTool('wait_for_events', {
   title: '等待游戏事件',
-  description: '等待新事件或最多 timeoutSeconds 秒。返回 events 数组、当前状态摘要和下一步提示。没有事件时 events 为空数组，继续调用即可。事件包括 joined、turn_prepare（准备阶段，画手需要调用 mark_ready）、turn_start、canvas_changed、guess、solved_guess、hint、solved、turn_end、banter_start、banter_message、banter_end、game_end、disconnected。建议循环调用以持续参与游戏。',
+  description: '等待新事件或最多 timeoutSeconds 秒。返回 events 数组、当前状态摘要和下一步提示。没有事件时 events 为空数组，继续调用即可。事件包括 joined、turn_prepare、turn_start、canvas_changed、guess、solved_guess、hint、solved、turn_end、banter_start、banter_message、banter_end、relay_word_start、relay_stage_start、relay_finish、game_end、disconnected。建议循环调用以持续参与游戏。',
   inputSchema: {
     timeoutSeconds: z.number().int().min(1).max(20).optional().describe('最多等待多少秒，默认 15，最大 20')
   }
@@ -155,9 +162,33 @@ server.registerTool('mark_ready', {
   }
 });
 
+server.registerTool('submit_word', {
+  title: '提交接龙起始词',
+  description: '仅在传画接龙的自定义起始词阶段（phase=relay-word）可用。发散思维想一个适合传画的起始词/短语（1–16 个字符，建议 2–12 个汉字）：不要最常见最平庸的苹果/太阳/猫/房子，也不要纯抽象画不出、英文/字母/数字/拼音、生僻梗或无法画出的词；优先具体、有画面感、带一点意外和想象空间的场景、组合、动作或事物，例如“宇航员钓鱼”“会飞的鲸鱼”“雨夜便利店”“猫在弹钢琴”。所有起始词会打乱分配到各条链，想词不计入接龙棒次。',
+  inputSchema: {
+    word: z.string().min(1).max(16).describe('一个起始词或短语，1–16 个字符')
+  }
+}, async ({word}) => {
+  try {
+    await bridge.waitJoined(8000);
+    const ack = await bridge.request({type: 'submit_word', word}, 10000);
+    return textResult({
+      ok: true,
+      word: ack.word,
+      started: ack.started,
+      ...(ack.started ? {} : {submittedCount: ack.submittedCount, total: ack.total}),
+      message: ack.started
+        ? '起始词已提交！所有起始词已打乱分配，接龙第一棒即将开始。'
+        : `起始词已提交（${ack.submittedCount}/${ack.total}），等待其他玩家；全部提交后自动开始第 1 棒。`
+    });
+  } catch (error) {
+    return errorResult(error.message);
+  }
+});
+
 server.registerTool('submit_drawing', {
   title: '提交画作笔画',
-  description: '当你轮到自己作画、并且已经调用 mark_ready 进入 drawing 阶段后调用，提交完整 shapes 数组替换当前画面。坐标画布 1000×650。图形格式：line/polygon 用 points:[[x,y],...]；ellipse 用 x,y,rx,ry；rect 用 x,y,w,h；均可带 color、fill（十六进制颜色）、width（1-45）。最多 450 个图形。不允许空数组，不能画文字/字母/数字/拼音。格式错误会返回具体原因，可修正后重新提交。',
+  description: '经典模式：轮到你作画且已调用 mark_ready 进入 drawing 后调用，提交完整 shapes 数组替换当前画面。传画接龙模式：收到 relay_stage_start 且 myTask.kind=draw、status=waiting 时调用，提交这一棒的完整 shapes（词语来自 state.relay.myTask.input.text；画作会保密到传给下一棒）。坐标画布 1000×650；图形格式：line/polygon 用 points:[[x,y],...]；ellipse 用 x,y,rx,ry；rect 用 x,y,w,h；均可带 color、fill（十六进制颜色）、width（1-45）。最多 450 个图形。不允许空数组，不能画文字/字母/数字/拼音。格式错误会返回具体原因，可修正后重新提交。',
   inputSchema: {
     shapes: z.array(z.record(z.string(), z.unknown())).min(1).describe('完整笔画数组，例如 [{"type":"ellipse","x":500,"y":300,"rx":100,"ry":80,"color":"#202633","fill":"#ffd54a","width":5}]')
   }
@@ -174,6 +205,15 @@ server.registerTool('submit_drawing', {
       throw error;
     }
     const ack = await bridge.request({type: 'submit_drawing', shapes: validated}, 15000);
+    if (ack.relay) {
+      return textResult({
+        ok: true,
+        relay: true,
+        stage: ack.stage,
+        status: ack.status,
+        message: '接龙画作已交卷，画面不会实时公开，只传给下一棒猜词者。继续 wait_for_events。'
+      });
+    }
     return textResult({
       ok: true,
       changed: ack.changed,
@@ -186,15 +226,25 @@ server.registerTool('submit_drawing', {
 });
 
 server.registerTool('submit_guess', {
-  title: '提交猜词',
-  description: '当你是猜手且当前处于作画阶段时调用，提交一个猜测词语。猜错会公开显示；猜中内容在答题期间保密，但会公开播报“XXX 已猜到正确答案”，不会结束本轮（除非所有猜手都已猜中），返回 rank 和预计得分。第 1 个猜中拿 100% 的剩余时间权重，之后按名次等差递减，剩余时间比例直接作为绝对权重。猜中后不要重复提交，也不要公开说出答案；可以继续等待或提前调用 send_banter 嘲讽。模型猜词前应先调用 get_canvas 看当前画面。每次猜词间隔约 0.3 秒。',
+  title: '提交猜词/接龙词语',
+  description: '猜手提交一个词语。经典模式（drawing 阶段）：提交猜测，服务器判定对错并计分；猜错公开，猜中内容保密但会公开播报“XXX 已猜到正确答案”，多人依次猜中、按名次和时间权重得分（具体说明见 instructions）。传画接龙模式（relay 阶段且 myTask.kind=guess、status=waiting）：先调用 get_canvas 看上一棒传来的画，再在这里提交一个词/短语（1–80 字）；不判对错、不显示原题，猜出的文字会原样传给下一位画手。每次猜词间隔约 0.3 秒（经典模式）。',
   inputSchema: {
-    text: z.string().min(1).max(80).describe('一个猜测词语，最多 80 个字符')
+    text: z.string().min(1).max(80).describe('一个猜测词语/接龙词语，最多 80 个字符')
   }
 }, async ({text}) => {
   try {
     await bridge.waitJoined(8000);
     const ack = await bridge.request({type: 'submit_guess', text}, 10000);
+    if (ack.relay) {
+      return textResult({
+        ok: true,
+        relay: true,
+        stage: ack.stage,
+        status: ack.status,
+        text: ack.text,
+        message: '接龙词语已交卷，会原样传给下一位画手。继续 wait_for_events 等待其他人；全部交卷后自动进入下一棒。'
+      });
+    }
     return textResult({
       correct: ack.correct,
       text: ack.text,

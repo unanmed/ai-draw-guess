@@ -8,11 +8,25 @@ import {
 import {validateShapes, DrawingFormatError} from '../lib/shapes.mjs';
 
 export const DEFAULT_SETTINGS = Object.freeze({
+  mode: 'classic',
+  relaySource: 'random',
   category: '动物',
   level: 'easy',
   rounds: 1,
   turnSeconds: 90
 });
+
+const RELAY_WORD_MAX_LENGTH = 16;
+const RELAY_GUESS_MAX_LENGTH = 80;
+
+function relayRoutes(ids) {
+  // Mirrors lib/relay.mjs relayRoutes: randomized Latin square so every chain
+  // contains every player once and every stage has one task per player.
+  const people = shuffle(ids.slice());
+  const rows = shuffle(ids.map((_, i) => i));
+  const columns = shuffle(ids.map((_, i) => i));
+  return rows.map(r => columns.map(c => people[(r + c) % ids.length]));
+}
 
 const MAX_PLAYERS_HARD_LIMIT = 16;
 const MAX_NAME_LENGTH = 20;
@@ -53,16 +67,24 @@ function safeEqual(a, b) {
 }
 
 export function validateSettings(input, current = DEFAULT_SETTINGS) {
-  const next = {...current};
+  const next = {...DEFAULT_SETTINGS, ...current};
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
     throw fail('BAD_SETTINGS', '房间设置格式无效。');
   }
+  if ('mode' in input) next.mode = input.mode;
+  if ('relaySource' in input) next.relaySource = input.relaySource;
   if ('category' in input) next.category = input.category;
   if ('level' in input) next.level = input.level;
   else if ('category' in input && input.category !== current.category) next.level = 'easy';
   if ('rounds' in input) next.rounds = input.rounds;
   if ('turnSeconds' in input) next.turnSeconds = input.turnSeconds;
 
+  if (!['classic', 'relay'].includes(next.mode)) {
+    throw fail('BAD_SETTINGS', '玩法模式无效。');
+  }
+  if (!['random', 'custom'].includes(next.relaySource)) {
+    throw fail('BAD_SETTINGS', '接龙起始词来源无效。');
+  }
   let levels;
   try {
     levels = getWordLevels(next.category);
@@ -88,6 +110,8 @@ export class Room {
     prepareTimeoutMs = 120000,
     banterTimeoutMs = 90000,
     banterMaxMessages = 3,
+    relayAdvanceDelayMs = 1200,
+    relayStageTimeoutMs = 0,
     now = () => Date.now(),
     onChange = null
   } = {}) {
@@ -97,13 +121,19 @@ export class Room {
     this.prepareTimeoutMs = prepareTimeoutMs;
     this.banterTimeoutMs = banterTimeoutMs;
     this.banterMaxMessages = banterMaxMessages;
+    this.relayAdvanceDelayMs = relayAdvanceDelayMs;
+    this.relayStageTimeoutMs = relayStageTimeoutMs;
     this.now = now;
     this.onChange = onChange;
 
     this.players = new Map();
     this.hostId = null;
     this.phase = 'lobby';
+    this.mode = 'classic';
     this.settings = {...DEFAULT_SETTINGS};
+    this.relay = null;
+    this.relayAdvanceTimer = null;
+    this.relayStageTimer = null;
 
     this.order = [];
     this.deck = [];
@@ -147,7 +177,9 @@ export class Room {
     clearTimeout(this.nextTimer);
     clearTimeout(this.prepareTimer);
     clearTimeout(this.banterTimer);
-    this.turnTimer = this.hintTimer = this.nextTimer = this.prepareTimer = this.banterTimer = null;
+    clearTimeout(this.relayAdvanceTimer);
+    clearTimeout(this.relayStageTimer);
+    this.turnTimer = this.hintTimer = this.nextTimer = this.prepareTimer = this.banterTimer = this.relayAdvanceTimer = this.relayStageTimer = null;
   }
 
   touch() {
@@ -304,35 +336,341 @@ export class Room {
     if (this.players.size < 2) {
       throw fail('TOO_FEW_PLAYERS', '至少需要 2 名玩家才能开始（朋友或 Agent 均可）。');
     }
+
+    const relayMode = this.settings.mode === 'relay';
     const totalTurns = this.players.size * this.settings.rounds;
-    const pool = getWordPool(this.settings.category, this.settings.level);
-    if (pool.length < totalTurns) {
-      throw fail('NOT_ENOUGH_WORDS', `这个题库只有 ${pool.length} 个词，不够本局使用，请减少轮数。`);
+    if (relayMode) {
+      if (this.settings.relaySource === 'random') {
+        const pool = getWordPool(this.settings.category, this.settings.level);
+        if (pool.length < this.players.size) {
+          throw fail('NOT_ENOUGH_WORDS', `这个题库只有 ${pool.length} 个词，不够本局使用。`);
+        }
+      }
+    } else {
+      const pool = getWordPool(this.settings.category, this.settings.level);
+      if (pool.length < totalTurns) {
+        throw fail('NOT_ENOUGH_WORDS', `这个题库只有 ${pool.length} 个词，不够本局使用，请减少轮数。`);
+      }
     }
 
     this.clearTimers();
     this.prepareEndsAt = 0;
     this.turnStartedAt = 0;
     this.turnEndsAt = 0;
+    this.revealEndsAt = 0;
     this.banterStartedAt = 0;
     this.banterEndsAt = 0;
     this.banterCounts = new Map();
     this.banterDone = new Set();
     this.banterPassive = new Map();
     this.pendingCorrect = [];
+    this.relay = null;
+    this.result = null;
+    this.round = 0;
+    this.drawerId = null;
+    this.word = null;
+    this.hint = null;
+    this.shapes = [];
+    this.revision++;
+    this.messages = [];
 
     for (const player of this.players.values()) {
       player.score = 0;
       player.lastGuessAt = 0;
     }
+
+    if (relayMode) {
+      this.mode = 'relay';
+      this.rounds = 0;
+      this.totalTurns = 0;
+      this.deck = [];
+      const ids = [...this.players.keys()];
+      const routes = relayRoutes(ids);
+      const totalStages = ids.length;
+      this.addMessage('system', {text: `传画接龙开始：${ids.length} 位玩家，共 ${totalStages} 棒`});
+      if (this.settings.relaySource === 'custom') {
+        this.relay = {
+          source: 'custom',
+          routes,
+          totalStages,
+          totalPlayers: ids.length,
+          names: Object.fromEntries([...this.players.values()].map(player => [player.id, player.name])),
+          submittedWords: new Map(),
+          chains: [],
+          tasks: new Map(),
+          stage: -1
+        };
+        this.phase = 'relay-word';
+        this.addMessage('system', {text: '先想一个词：每位玩家提交一个起始词（不计入接龙棒次）'});
+        this.changed();
+        return null;
+      }
+      const pool = getWordPool(this.settings.category, this.settings.level);
+      const answers = shuffle(pool.slice()).slice(0, ids.length).map(entry => entry.answer);
+      this.relay = {
+        source: 'random',
+        routes,
+        totalStages,
+        totalPlayers: ids.length,
+        names: Object.fromEntries([...this.players.values()].map(player => [player.id, player.name])),
+        submittedWords: new Map(),
+        stage: -1,
+        tasks: new Map(),
+        chains: routes.map((route, index) => ({
+          id: randomUUID(),
+          ownerId: route[0],
+          route,
+          answer: answers[index],
+          steps: []
+        }))
+      };
+      this.beginRelayStage(0);
+      return null;
+    }
+
+    this.mode = 'classic';
+    const pool = getWordPool(this.settings.category, this.settings.level);
     this.deck = shuffle(pool.slice()).slice(0, totalTurns);
     this.rounds = this.settings.rounds;
     this.totalTurns = totalTurns;
     this.order = shuffle([...this.players.keys()]);
-    this.messages = [];
     this.addMessage('system', {text: `新一局开始：${this.players.size} 名玩家，共 ${totalTurns} 题`});
     this.beginPreparing(0);
-    return this.result;
+    return null;
+  }
+
+  relayWordNormalize(raw) {
+    const text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+    if (!text || Array.from(text).length > RELAY_WORD_MAX_LENGTH) {
+      throw fail('BAD_WORD', `起始词需要 1–${RELAY_WORD_MAX_LENGTH} 个字符。`);
+    }
+    if (/[\u0000-\u001f\u007f]/.test(text)) throw fail('BAD_WORD', '起始词包含不可用字符。');
+    return text;
+  }
+
+  fillMissingRelayWords() {
+    const missing = [...this.players.keys()].filter(id => !this.relay.submittedWords.has(id));
+    if (!missing.length) return 0;
+    const pool = shuffle(getWordPool(this.settings.category, this.settings.level).slice()).map(entry => entry.answer);
+    const used = new Set([...this.relay.submittedWords.values()].map(word => word.toLowerCase()));
+    let poolIndex = 0;
+    for (const id of missing) {
+      let word = '';
+      while (poolIndex < pool.length) {
+        const candidate = pool[poolIndex++];
+        if (!used.has(candidate.toLowerCase())) {
+          word = candidate;
+          break;
+        }
+      }
+      if (!word) word = `随机词${poolIndex}`;
+      used.add(word.toLowerCase());
+      this.relay.submittedWords.set(id, word);
+    }
+    return missing.length;
+  }
+
+  buildRelayChainsFromWords() {
+    const words = shuffle([...this.relay.submittedWords.values()]);
+    this.relay.chains = this.relay.routes.map((route, index) => ({
+      id: randomUUID(),
+      ownerId: route[0],
+      route,
+      answer: words[index],
+      steps: []
+    }));
+    this.relay.submittedWords = new Map();
+  }
+
+  submitWord(playerId, rawWord) {
+    const player = this.getPlayer(playerId);
+    if (this.phase !== 'relay-word' || !this.relay) throw fail('BAD_PHASE', '当前不在收集起始词阶段。');
+    const word = this.relayWordNormalize(rawWord);
+    const updated = this.relay.submittedWords.has(playerId);
+    this.relay.submittedWords.set(playerId, word);
+    if (!updated) this.addMessage('system', {text: `${player.name} 已提交起始词`});
+    if (this.relay.submittedWords.size >= this.relay.totalPlayers) {
+      this.buildRelayChainsFromWords();
+      this.beginRelayStage(0);
+      return {relay: true, word, started: true};
+    }
+    this.changed();
+    return {
+      relay: true,
+      word,
+      updated,
+      started: false,
+      submittedCount: this.relay.submittedWords.size,
+      total: this.relay.totalPlayers
+    };
+  }
+
+  beginRelayStage(stage) {
+    this.clearTimers();
+    this.phase = 'relay';
+    this.relay.stage = stage;
+    this.relay.tasks = new Map();
+    const kind = stage % 2 === 0 ? 'draw' : 'guess';
+    this.relay.kind = kind;
+    for (const chain of this.relay.chains) {
+      const playerId = chain.route[stage];
+      const previous = stage > 0 ? chain.steps[stage - 1] : null;
+      let input = null;
+      let skipReason = '';
+      if (kind === 'draw') {
+        if (stage === 0) input = {text: chain.answer};
+        else if (previous && !previous.skipped && previous.kind === 'guess' && previous.text) input = {text: previous.text};
+        else skipReason = '上一棒没有传来词语，本棒留空。';
+      } else if (previous && !previous.skipped && previous.kind === 'draw' && Array.isArray(previous.shapes)) {
+        input = {shapes: previous.shapes};
+      } else {
+        skipReason = '上一棒没有传来画作，本棒留空。';
+      }
+      const task = {playerId, chainId: chain.id, kind, status: input ? 'waiting' : 'skipped', input, skipReason};
+      this.relay.tasks.set(playerId, task);
+      if (!input) {
+        chain.steps[stage] = {
+          position: stage,
+          playerId,
+          kind,
+          skipped: true,
+          skipReason
+        };
+      }
+    }
+    this.addMessage('system', {text: `第 ${stage + 1} / ${this.relay.totalStages} 棒 · 全员${kind === 'draw' ? '画图' : '猜词'}`});
+
+    if (this.relayStageTimeoutMs > 0) {
+      this.relayStageTimer = setTimeout(() => {
+        this.relayStageTimer = null;
+        if (this.phase === 'relay' && this.relay.stage === stage) {
+          this.skipRelayStage('等待超时，未交卷内容留空。');
+        }
+      }, this.relayStageTimeoutMs);
+      this.relayStageTimer.unref?.();
+    }
+
+    this.changed();
+    if (this.relayStageReady()) this.scheduleRelayAdvance();
+  }
+
+  relayStageReady() {
+    if (this.phase !== 'relay' || !this.relay) return false;
+    return [...this.relay.tasks.values()].every(task => task.status === 'submitted' || task.status === 'skipped');
+  }
+
+  scheduleRelayAdvance() {
+    if (this.phase !== 'relay' || !this.relay || this.relayAdvanceTimer) return;
+    this.relayAdvanceTimer = setTimeout(() => {
+      this.relayAdvanceTimer = null;
+      if (this.phase === 'relay') this.advanceRelayStage();
+    }, this.relayAdvanceDelayMs);
+    this.relayAdvanceTimer.unref?.();
+  }
+
+  advanceRelayStage() {
+    if (this.phase !== 'relay' || !this.relay) return;
+    clearTimeout(this.relayAdvanceTimer);
+    clearTimeout(this.relayStageTimer);
+    this.relayAdvanceTimer = null;
+    this.relayStageTimer = null;
+    const nextStage = this.relay.stage + 1;
+    if (nextStage >= this.relay.totalStages) {
+      this.finishRelay();
+      return;
+    }
+    this.beginRelayStage(nextStage);
+  }
+
+  finishRelay() {
+    if (this.phase !== 'relay' || !this.relay) return;
+    this.clearTimers();
+    this.phase = 'finished';
+    this.addMessage('system', {text: '接龙完成！已展开所有接龙链。'});
+    this.changed();
+  }
+
+  skipCurrentRelayStage(reason = '房主跳过了未交卷内容。') {
+    if (this.phase !== 'relay' || !this.relay) return;
+    const stage = this.relay.stage;
+    const kind = stage % 2 === 0 ? 'draw' : 'guess';
+    for (const chain of this.relay.chains) {
+      const playerId = chain.route[stage];
+      const task = this.relay.tasks.get(playerId);
+      if (!task || (task.status !== 'waiting' && task.status !== 'submitted')) continue;
+      if (task.status === 'waiting') {
+        chain.steps[stage] = {
+          position: stage,
+          playerId,
+          kind,
+          skipped: true,
+          skipReason: '房主跳过，本棒留空。'
+        };
+        task.status = 'skipped';
+        task.skipReason = '房主跳过，本棒留空。';
+      }
+    }
+    this.addMessage('system', {text: `第 ${stage + 1} 棒：房主跳过了未交卷任务`});
+    clearTimeout(this.relayAdvanceTimer);
+    clearTimeout(this.relayStageTimer);
+    this.relayAdvanceTimer = null;
+    this.relayStageTimer = null;
+    this.advanceRelayStage();
+  }
+
+  submitRelayDrawing(playerId, inputShapes) {
+    const player = this.getPlayer(playerId);
+    const task = this.relay.tasks.get(playerId);
+    if (!task) throw fail('NO_TASK', '这一棒没有你的任务。');
+    if (task.kind !== 'draw') throw fail('BAD_TASK', '你这一棒的任务是猜词，不是画图。');
+    if (task.status !== 'waiting') throw fail('ALREADY_SUBMITTED', '你这一棒已经交卷或已留空。');
+    if (!Array.isArray(inputShapes)) throw fail('BAD_DRAWING', 'shapes 必须是笔画数组。');
+    let shapes;
+    try {
+      shapes = validateShapes(inputShapes);
+    } catch (error) {
+      if (error instanceof DrawingFormatError) throw fail('BAD_DRAWING', error.message);
+      throw error;
+    }
+    const chain = this.relay.chains.find(item => item.id === task.chainId);
+    chain.steps[this.relay.stage] = {
+      position: this.relay.stage,
+      playerId,
+      kind: 'draw',
+      shapes
+    };
+    task.status = 'submitted';
+    task.input = null;
+    this.touch();
+    this.changed();
+    if (this.relayStageReady()) this.scheduleRelayAdvance();
+    return {relay: true, ok: true, stage: this.relay.stage, kind: 'draw', status: 'submitted'};
+  }
+
+  submitRelayGuess(playerId, rawText) {
+    this.getPlayer(playerId);
+    const task = this.relay.tasks.get(playerId);
+    if (!task) throw fail('NO_TASK', '这一棒没有你的任务。');
+    if (task.kind !== 'guess') throw fail('BAD_TASK', '你这一棒的任务是画图，不是猜词。');
+    if (task.status !== 'waiting') throw fail('ALREADY_SUBMITTED', '你这一棒已经交卷或已留空。');
+    const text = String(rawText ?? '').replace(/\s+/g, ' ').trim();
+    if (!text || Array.from(text).length > RELAY_GUESS_MAX_LENGTH) {
+      throw fail('BAD_GUESS', `接龙猜词需要 1–${RELAY_GUESS_MAX_LENGTH} 个字符。`);
+    }
+    if (/[\u0000-\u001f\u007f]/.test(text)) throw fail('BAD_GUESS', '接龙猜词包含不可用字符。');
+    const chain = this.relay.chains.find(item => item.id === task.chainId);
+    chain.steps[this.relay.stage] = {
+      position: this.relay.stage,
+      playerId,
+      kind: 'guess',
+      text
+    };
+    task.status = 'submitted';
+    task.input = null;
+    this.touch();
+    this.changed();
+    if (this.relayStageReady()) this.scheduleRelayAdvance();
+    return {relay: true, ok: true, stage: this.relay.stage, kind: 'guess', status: 'submitted', text};
   }
 
   beginPreparing(index) {
@@ -645,6 +983,7 @@ export class Room {
   }
 
   submitDrawing(playerId, inputShapes) {
+    if (this.phase === 'relay') return this.submitRelayDrawing(playerId, inputShapes);
     this.getPlayer(playerId);
     if (this.phase !== 'drawing') throw fail('BAD_PHASE', '当前不在作画阶段。');
     if (playerId !== this.drawerId) throw fail('NOT_DRAWER', '只有本轮画手可以提交画面。');
@@ -666,6 +1005,7 @@ export class Room {
   }
 
   submitGuess(playerId, rawText) {
+    if (this.phase === 'relay') return this.submitRelayGuess(playerId, rawText);
     const player = this.getPlayer(playerId);
     if (this.phase !== 'drawing') throw fail('BAD_PHASE', '当前不在猜题阶段。');
     if (playerId === this.drawerId) throw fail('DRAWER_CANNOT_GUESS', '画手不能猜自己的题。');
@@ -737,6 +1077,17 @@ export class Room {
 
   hostSkip(actorId) {
     this.requireHost(actorId);
+    if (this.phase === 'relay-word' && this.relay) {
+      const filled = this.fillMissingRelayWords();
+      if (filled) this.addMessage('system', {text: `未提交的起始词已用题库随机词补全（${filled} 个）`});
+      this.buildRelayChainsFromWords();
+      this.beginRelayStage(0);
+      return {reason: 'relay_words_filled'};
+    }
+    if (this.phase === 'relay' && this.relay) {
+      this.skipCurrentRelayStage();
+      return {reason: 'relay_stage_skipped'};
+    }
     if (this.phase === 'banter') {
       this.endBanter('skipped');
       return {reason: 'banter_skipped'};
@@ -746,6 +1097,71 @@ export class Room {
     }
     const ended = this.endTurn('skipped');
     return ended.result;
+  }
+
+  relaySnapshotFor(playerId) {
+    if (!this.relay) return null;
+    const nameOf = id => this.relay.names?.[id] || this.players.get(id)?.name || '已离开';
+    if (this.phase === 'relay-word') {
+      const word = this.relay.submittedWords.get(playerId);
+      return {
+        source: 'custom',
+        totalStages: this.relay.totalStages,
+        wordPhase: {
+          submittedCount: this.relay.submittedWords.size,
+          total: this.relay.totalPlayers,
+          youSubmitted: Boolean(word),
+          yourWord: word || null
+        }
+      };
+    }
+    if (this.phase === 'relay') {
+      const task = this.relay.tasks.get(playerId);
+      const tasks = [...this.relay.tasks.values()];
+      return {
+        source: this.relay.source,
+        stage: this.relay.stage,
+        totalStages: this.relay.totalStages,
+        kind: this.relay.stage % 2 === 0 ? 'draw' : 'guess',
+        doneCount: tasks.filter(item => item.status === 'submitted' || item.status === 'skipped').length,
+        totalTasks: tasks.length,
+        myTask: task ? {
+          kind: task.kind,
+          status: task.status,
+          input: task.input
+            ? task.kind === 'draw'
+              ? {text: task.input.text}
+              : {shapes: structuredClone(task.input.shapes || [])}
+            : null,
+          ...(task.skipReason ? {skipReason: task.skipReason} : {})
+        } : null
+      };
+    }
+    if (this.phase === 'finished') {
+      return {
+        source: this.relay.source,
+        totalStages: this.relay.totalStages,
+        chains: this.relay.chains.map(chain => ({
+          id: chain.id,
+          ownerId: chain.ownerId,
+          ownerName: nameOf(chain.ownerId),
+          answer: chain.answer,
+          route: chain.route.map(id => ({id, name: nameOf(id)})),
+          steps: chain.steps.map(step => step ? {
+            position: step.position,
+            playerId: step.playerId,
+            playerName: nameOf(step.playerId),
+            kind: step.kind,
+            skipped: Boolean(step.skipped),
+            ...(step.skipReason ? {skipReason: step.skipReason} : {}),
+            ...(step.kind === 'draw'
+              ? {shapes: step.skipped ? [] : structuredClone(step.shapes || [])}
+              : {text: step.skipped ? '' : step.text || ''})
+          } : null)
+        }))
+      };
+    }
+    return null;
   }
 
   snapshotFor(playerId) {
@@ -770,6 +1186,7 @@ export class Room {
       room: {
         code: this.code,
         phase: this.phase,
+        mode: this.mode,
         hostId: this.hostId,
         maxPlayers: this.maxPlayers,
         settings: {...this.settings},
@@ -817,6 +1234,7 @@ export class Room {
         ? {...this.result}
         : null,
       banter: (this.phase === 'banter' || pendingMe) ? this.banterSummary() : null,
+      relay: this.relaySnapshotFor(playerId),
       messages: this.messages.map(message => ({...message}))
     };
   }

@@ -10,6 +10,64 @@ function tokenKey(url, roomCode, name) {
   return `${url}|${roomCode}|${name}`;
 }
 
+function summarizeRelay(state) {
+  const relay = state.relay;
+  if (!relay) return null;
+  const phase = state.room.phase;
+  if (phase === 'relay-word') {
+    return {
+      source: 'custom',
+      totalStages: relay.totalStages,
+      wordPhase: relay.wordPhase
+    };
+  }
+  if (phase === 'relay') {
+    const task = relay.myTask;
+    return {
+      source: relay.source,
+      stage: relay.stage,
+      stageNumber: relay.stage + 1,
+      totalStages: relay.totalStages,
+      kind: relay.kind,
+      doneCount: relay.doneCount,
+      totalTasks: relay.totalTasks,
+      myTask: task
+        ? {
+            kind: task.kind,
+            status: task.status,
+            ...(task.kind === 'draw' && task.input ? {input: {text: task.input.text}} : {}),
+            ...(task.kind === 'guess' && task.input
+              ? {input: {drawing: true, shapeCount: task.input.shapes?.length || 0}}
+              : {}),
+            ...(task.skipReason ? {skipReason: task.skipReason} : {})
+          }
+        : null
+    };
+  }
+  if (phase === 'finished') {
+    return {
+      source: relay.source,
+      totalStages: relay.totalStages,
+      chains: (relay.chains || []).map(chain => ({
+        ownerName: chain.ownerName,
+        answer: chain.answer,
+        route: (chain.route || []).map(player => player.name),
+        steps: (chain.steps || []).filter(Boolean).map(step => ({
+          position: step.position,
+          playerName: step.playerName,
+          kind: step.kind,
+          skipped: step.skipped,
+          ...(step.skipReason ? {skipReason: step.skipReason} : {}),
+          ...(step.kind === 'guess'
+            ? {text: step.text}
+            : {drawing: true, shapeCount: step.shapes?.length || 0})
+        }))
+      }))
+    };
+  }
+  return null;
+}
+
 export function summarizeState(state) {
   if (!state) return null;
   const remaining = seconds => Math.max(0, Math.ceil(seconds));
@@ -56,6 +114,7 @@ export function summarizeState(state) {
         }
       : null,
     banter,
+    relay: summarizeRelay(state),
     result: state.result,
     messages: (state.messages || []).slice(-20)
   };
@@ -66,6 +125,25 @@ export function buildHint(state) {
   const {phase} = state.room;
   if (phase === 'lobby') {
     return '现在在房间大厅，等待房主开始游戏。可以反复调用 wait_for_events 等待；也可以调用 get_state 查看玩家和设置。';
+  }
+  if (phase === 'relay-word') {
+    const wordPhase = state.relay?.wordPhase;
+    if (wordPhase?.youSubmitted) {
+      return `你已提交起始词「${wordPhase.yourWord || ''}」，等待其他玩家提交（${wordPhase.submittedCount}/${wordPhase.total}）。继续 wait_for_events；全部提交后会自动开始接龙第 1 棒。`;
+    }
+    return '现在是传画接龙的“起始词”阶段（不计入棒次）：每人想一个起始词。请调用 submit_word 发散思维出一个既有画面感、又带点意外和想象空间的词/短语：避免最常见的苹果/太阳/猫/房子，也避免纯抽象概念、英文/字母/数字/拼音/生僻梗或无法画出的词；优先具体的场景、组合、动作或带反转的事物（如“宇航员钓鱼”“会飞的鲸鱼”“雨夜便利店”“猫在弹钢琴”）。提交后等待其他玩家，全部提交后自动开始接龙。';
+  }
+  if (phase === 'relay') {
+    const relay = state.relay;
+    const task = relay?.myTask;
+    const progress = `第 ${(relay?.stage ?? 0) + 1}/${relay?.totalStages ?? '?'} 棒 · 已交卷 ${relay?.doneCount ?? 0}/${relay?.totalTasks ?? '?'}`;
+    if (!task) return `${progress}：本棒没有你的任务，继续 wait_for_events。`;
+    if (task.status === 'skipped') return `${progress}：你这一棒留空（${task.skipReason || '上一棒未传来内容'}），等待下一棒。`;
+    if (task.status === 'submitted') return `${progress}：你已经交卷，继续 wait_for_events 等待其他人；全部交卷后自动进入下一棒。`;
+    if (task.kind === 'draw') {
+      return `${progress}：轮到你画图。把收到的词语转成简笔画：词语在 state.relay.myTask.input.text（只给你看），用 submit_drawing 提交完整 shapes（1000×650）。接龙画作不会实时公开，只作为下一棒猜词者的附图；不要画文字、字母或数字。`;
+    }
+    return `${progress}：轮到你猜词。调用 get_canvas 查看上一棒传来的画，再用 submit_guess 提交一个词/短语传给下一位画手；传画接龙不判对错，也不显示原题，只根据当前画面猜最贴近的答案（本局题库分类：${state.relay?.source === 'random' ? state.room.settings?.category || '题库' : '自定义起始词'}）。`;
   }
   if (phase === 'preparing') {
     const isDrawer = state.turn?.drawerId === state.you?.id;
@@ -103,6 +181,9 @@ export function buildHint(state) {
     return '本轮已经结束，答案已公布，等待系统进入下一轮。可以调用 wait_for_events。';
   }
   if (phase === 'finished') {
+    if (state.relay?.chains) {
+      return '传画接龙已完成，所有接龙链已经展开。可以调用 get_state 查看每条链的原题、画作摘要和猜词结果；等待房主再来一局或切换房间。';
+    }
     return '本局结束。可以调用 get_state 查看最终排名，等待房主开始下一局。';
   }
   return '调用 get_state 查看当前状态。';
@@ -156,6 +237,8 @@ export class GameBridge {
     this.drawingNotifiedKey = null;
     this.revealNotifiedKey = null;
     this.banterNotifiedKey = null;
+    this.relayWordNotified = false;
+    this.relayStageNotifiedKey = null;
     this.finishedNotified = false;
     this.hintKey = null;
     this.canvasTimer = null;
@@ -482,8 +565,61 @@ export class GameBridge {
       this.banterNotifiedKey = null;
       this.pushEvent({type: 'banter_end', message: '斗嘴阶段结束。'});
     }
+    if (phase !== 'relay-word') this.relayWordNotified = false;
+    if (phase !== 'relay') this.relayStageNotifiedKey = null;
 
-    if (phase === 'banter') {
+    if (phase === 'relay-word') {
+      if (!this.relayWordNotified) {
+        this.relayWordNotified = true;
+        this.finishedNotified = false;
+        this.activeTurnKey = null;
+        this.drawingNotifiedKey = null;
+        const wordPhase = next.relay?.wordPhase;
+        this.pushEvent({
+          type: 'relay_word_start',
+          totalStages: next.relay?.totalStages,
+          wordPhase,
+          message: `传画接龙开始：先想起始词（不计入棒次）。每位玩家提交一个起始词，现在已提交 ${wordPhase?.submittedCount ?? 0}/${wordPhase?.total ?? next.players.length}。调用 submit_word 发散思维出一个有画面感的词/短语：不要最普通常见的苹果/太阳/猫/房子，也不要纯抽象、英文数字拼音、生僻梗或无法画出的词；选具体又有意外和想象空间的场景、组合或动作。`
+        });
+      }
+    } else if (phase === 'relay') {
+      const stageKey = `${next.room.code}:${next.relay?.stage}`;
+      if (stageKey !== this.relayStageNotifiedKey) {
+        this.relayStageNotifiedKey = stageKey;
+        this.finishedNotified = false;
+        this.activeTurnKey = null;
+        this.drawingNotifiedKey = null;
+        const relay = next.relay || {};
+        const task = relay.myTask;
+        let message = '';
+        let yourTask = null;
+        if (!task) {
+          message = `传画接龙第 ${(relay.stage ?? 0) + 1}/${relay.totalStages} 棒：本棒没有你的任务，继续 wait_for_events。`;
+        } else if (task.status === 'skipped') {
+          yourTask = {kind: task.kind, status: task.status, skipReason: task.skipReason || ''};
+          message = `传画接龙第 ${(relay.stage ?? 0) + 1}/${relay.totalStages} 棒：你这一棒留空（${task.skipReason || '上一棒未传来内容'}），等待下一棒。`;
+        } else if (task.kind === 'draw') {
+          const inputText = task.input?.text;
+          yourTask = {kind: 'draw', status: task.status, input: {text: inputText}};
+          message = `传画接龙第 ${(relay.stage ?? 0) + 1}/${relay.totalStages} 棒：轮到你画图。把收到的词语（state.relay.myTask.input.text = 「${inputText ?? ''}」）画出来，用 submit_drawing 提交完整 shapes（1000×650）；你的画不会实时公开，只传给下一棒猜词者，不要写文字/字母/数字。`;
+        } else {
+          const hasDrawing = Boolean(task.input?.shapes?.length);
+          yourTask = {kind: 'guess', status: task.status, input: hasDrawing ? {hasDrawing: true, shapeCount: task.input.shapes.length} : null};
+          message = `传画接龙第 ${(relay.stage ?? 0) + 1}/${relay.totalStages} 棒：轮到你猜词。调用 get_canvas 查看上一棒传来的画，再用 submit_guess 提交一个词/短语；传画接龙不判对错，也不显示原题，猜出的词会原样传给下一位画手。`;
+        }
+        this.pushEvent({
+          type: 'relay_stage_start',
+          stage: relay.stage,
+          stageNumber: (relay.stage ?? 0) + 1,
+          totalStages: relay.totalStages,
+          kind: relay.kind,
+          doneCount: relay.doneCount,
+          totalTasks: relay.totalTasks,
+          myTask: yourTask,
+          message
+        });
+      }
+    } else if (phase === 'banter') {
       const banterKey = `${next.room.code}:${next.room.turnIndex}`;
       if (banterKey !== this.banterNotifiedKey) {
         this.banterNotifiedKey = banterKey;
@@ -588,16 +724,26 @@ export class GameBridge {
         this.finishedNotified = true;
         this.activeTurnKey = null;
         this.drawingNotifiedKey = null;
-        const ranking = [...next.players].sort((a, b) => b.score - a.score);
-        this.pushEvent({
-          type: 'game_end',
-          players: ranking,
-          message: '本局结束。'
-        });
+        if (next.relay?.chains) {
+          this.pushEvent({
+            type: 'relay_finish',
+            totalStages: next.relay.totalStages,
+            chainCount: next.relay.chains.length,
+            message: '传画接龙完成，所有接龙链已展开。可以调用 get_state 查看结果；等待房主再来一局或切换房间。'
+          });
+        } else {
+          const ranking = [...next.players].sort((a, b) => b.score - a.score);
+          this.pushEvent({
+            type: 'game_end',
+            players: ranking,
+            message: '本局结束。'
+          });
+        }
       }
     } else if (phase === 'lobby') {
       this.activeTurnKey = null;
       this.drawingNotifiedKey = null;
+      this.relayStageNotifiedKey = null;
       this.finishedNotified = false;
     }
 
@@ -743,25 +889,44 @@ export class GameBridge {
   getCanvas() {
     const state = this.state;
     if (!state) throw new Error('尚未收到游戏状态。');
-    const shapes = state.drawing?.shapes || [];
+    let shapes = state.drawing?.shapes || [];
+    let meta = {
+      roomPhase: state.room.phase,
+      drawerId: state.turn?.drawerId ?? null,
+      drawerName: state.turn?.drawerName ?? null,
+      category: state.turn?.category ?? null,
+      length: state.turn?.length ?? null,
+      hint: state.turn?.hint ?? null,
+      shapeCount: shapes.length,
+      revision: state.drawing?.revision ?? 0,
+      youAreDrawer: state.turn?.drawerId === state.you?.id,
+      remainingSeconds: state.turn ? Math.max(0, Math.ceil((state.turn.endsAt - state.serverNow) / 1000)) : null
+    };
+    if (state.room.phase === 'relay' || state.room.phase === 'relay-word') {
+      const relay = state.relay || {};
+      const task = relay.myTask;
+      if (state.room.phase === 'relay' && task?.kind === 'guess') {
+        shapes = task.input?.shapes || [];
+      } else {
+        shapes = [];
+      }
+      meta = {
+        roomPhase: state.room.phase,
+        relayStage: relay.stage ?? null,
+        totalStages: relay.totalStages ?? null,
+        taskKind: task?.kind ?? null,
+        taskStatus: task?.status ?? null,
+        shapeCount: shapes.length,
+        message: state.room.phase === 'relay-word'
+          ? '起始词阶段，没有画布可看。'
+          : task?.kind === 'guess'
+            ? '这是上一棒传来的画，用 submit_guess 写一个词/短语传给下一位。'
+            : '本棒你是画手，不需要看画布；根据 get_state 中的词语作画。'
+      };
+    }
     const dataUrl = renderRelayDrawing(shapes);
     const base64 = dataUrl.split(',')[1];
-    return {
-      base64,
-      mimeType: 'image/png',
-      meta: {
-        roomPhase: state.room.phase,
-        drawerId: state.turn?.drawerId ?? null,
-        drawerName: state.turn?.drawerName ?? null,
-        category: state.turn?.category ?? null,
-        length: state.turn?.length ?? null,
-        hint: state.turn?.hint ?? null,
-        shapeCount: shapes.length,
-        revision: state.drawing?.revision ?? 0,
-        youAreDrawer: state.turn?.drawerId === state.you?.id,
-        remainingSeconds: state.turn ? Math.max(0, Math.ceil((state.turn.endsAt - state.serverNow) / 1000)) : null
-      }
-    };
+    return {base64, mimeType: 'image/png', meta};
   }
 
   clearCanvasTimer() {
@@ -801,6 +966,8 @@ export class GameBridge {
     this.drawingNotifiedKey = null;
     this.revealNotifiedKey = null;
     this.banterNotifiedKey = null;
+    this.relayWordNotified = false;
+    this.relayStageNotifiedKey = null;
     this.finishedNotified = false;
     this.hintKey = null;
     this.joinReqId = null;

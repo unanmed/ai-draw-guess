@@ -209,6 +209,109 @@ test('MCP 桥接：加入房间、事件轮询、看图与作为画手/猜手行
   assert.equal(nextPrepareState.room.turnIndex, 1);
 });
 
+test('MCP 桥接：传画接龙自定义起始词、画图、看图猜词与最终揭晓', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'drawguess-relay-'));
+  const app = createMultiplayerServer({relayAdvanceDelayMs: 20, logger: {error() {}, warn() {}, log() {}}});
+  const address = await app.listen(0, '127.0.0.1');
+  const url = `ws://127.0.0.1:${address.port}/ws`;
+  const host = connectWs(url);
+  const bridge = new GameBridge({
+    url,
+    roomCode: 'PLACEHOLDER',
+    name: '接龙Agent',
+    tokenPath: join(dir, 'token.json'),
+    log: {error() {}}
+  });
+
+  t.after(async () => {
+    await bridge.close().catch(() => {});
+    await host.close().catch(() => {});
+    await app.close().catch(() => {});
+    await rm(dir, {recursive: true, force: true});
+  });
+
+  await host.opened;
+  host.send({type: 'join', reqId: 1, name: '房主', kind: 'human'});
+  const welcome = await host.waitFor('welcome');
+  const code = welcome.state.room.code;
+  bridge.roomCode = code;
+  await bridge.start();
+  await bridge.waitJoined(3000);
+
+  host.send({
+    type: 'update_settings',
+    reqId: 2,
+    settings: {mode: 'relay', relaySource: 'custom', category: '成语', level: 'easy', rounds: 1, turnSeconds: 90}
+  });
+  await host.waitFor('ack', msg => msg.reqId === 2);
+  host.send({type: 'start_game', reqId: 3});
+  await host.waitFor('ack', msg => msg.reqId === 3);
+  await host.waitFor('state', state => state.room.phase === 'relay-word');
+
+  const wordEvents = await waitBridgeEvent(bridge, event => event.type === 'relay_word_start');
+  assert.ok(wordEvents.some(event => event.type === 'relay_word_start'));
+  assert.equal(bridge.state.relay.totalStages, 2);
+  assert.equal(bridge.state.relay.wordPhase.total, 2);
+  const wordAck = await bridge.request({type: 'submit_word', word: '宇航员钓鱼'});
+  assert.equal(wordAck.ok, true);
+  assert.equal(wordAck.relay, true);
+  host.send({type: 'submit_word', reqId: 4, word: '雨夜便利店'});
+  const hostWordAck = await host.waitFor('ack', msg => msg.reqId === 4);
+  assert.equal(hostWordAck.ok, true);
+  await host.waitFor('state', state => state.room.phase === 'relay' && state.relay.stage === 0);
+
+  const stageOneEvents = await waitBridgeEvent(bridge, event => event.type === 'relay_stage_start');
+  const stageOne = stageOneEvents.find(event => event.type === 'relay_stage_start');
+  assert.equal(stageOne.stageNumber, 1);
+  assert.equal(stageOne.totalStages, 2);
+  assert.equal(stageOne.myTask.kind, 'draw');
+  assert.equal(stageOne.myTask.status, 'waiting');
+  assert.equal(typeof bridge.state.relay.myTask.input.text, 'string');
+  assert.ok(['宇航员钓鱼', '雨夜便利店'].includes(bridge.state.relay.myTask.input.text));
+  assert.equal(bridge.state.relay.chains, undefined);
+
+  const shapes = [{type: 'rect', x: 80, y: 80, w: 160, h: 120, color: '#202633', fill: '#ffd54a', width: 5}];
+  const drawAck = await bridge.request({type: 'submit_drawing', shapes});
+  assert.equal(drawAck.relay, true);
+  assert.equal(drawAck.status, 'submitted');
+  host.send({type: 'submit_drawing', reqId: 5, shapes});
+  const hostDrawAck = await host.waitFor('ack', msg => msg.reqId === 5);
+  assert.equal(hostDrawAck.relay, true);
+  assert.equal(hostDrawAck.status, 'submitted');
+
+  const stageTwoEvents = await waitBridgeEvent(bridge, event => event.type === 'relay_stage_start');
+  const stageTwo = stageTwoEvents.find(event => event.type === 'relay_stage_start');
+  assert.equal(stageTwo.stageNumber, 2);
+  assert.equal(stageTwo.myTask.kind, 'guess');
+  assert.equal(stageTwo.myTask.input.shapeCount, 1);
+  const canvas = bridge.getCanvas();
+  assert.equal(canvas.meta.roomPhase, 'relay');
+  assert.equal(canvas.meta.taskKind, 'guess');
+  assert.equal(canvas.meta.shapeCount, 1);
+  assert.equal(pngBuffer(canvas.base64).toString('hex', 0, 8), '89504e470d0a1a0a');
+
+  const guessAck = await bridge.request({type: 'submit_guess', text: '猜出来的接力词'});
+  assert.equal(guessAck.relay, true);
+  assert.equal(guessAck.text, '猜出来的接力词');
+  host.send({type: 'submit_guess', reqId: 6, text: '另一个接力词'});
+  const hostGuessAck = await host.waitFor('ack', msg => msg.reqId === 6);
+  assert.equal(hostGuessAck.relay, true);
+
+  await host.waitFor('state', state => state.room.phase === 'finished');
+  const finishEvents = await waitBridgeEvent(bridge, event => event.type === 'relay_finish');
+  assert.ok(finishEvents.some(event => event.type === 'relay_finish'));
+  const finalSummary = summarizeState(bridge.state);
+  assert.equal(finalSummary.relay.chains.length, 2);
+  assert.equal(finalSummary.relay.totalStages, 2);
+  for (const chain of finalSummary.relay.chains) {
+    assert.equal(chain.steps.length, 2);
+    assert.equal(chain.steps[0].kind, 'draw');
+    assert.equal(chain.steps[0].shapeCount, 1);
+    assert.equal(chain.steps[1].kind, 'guess');
+    assert.ok(chain.steps[1].text);
+  }
+});
+
 test('MCP 桥接：运行时切换房间，房间不存在报错，切回旧房间自动恢复', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'drawguess-switch-'));
   const app = createMultiplayerServer({revealDelayMs: 20, logger: {error() {}, warn() {}, log() {}}});
@@ -303,7 +406,7 @@ test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events
   await client.connect(transport);
   const tools = await client.listTools();
   const names = tools.tools.map(tool => tool.name).sort();
-  assert.deepEqual(names, ['change_room', 'finish_banter', 'get_canvas', 'get_state', 'mark_ready', 'send_banter', 'submit_drawing', 'submit_guess', 'wait_for_events']);
+  assert.deepEqual(names, ['change_room', 'finish_banter', 'get_canvas', 'get_state', 'mark_ready', 'send_banter', 'submit_drawing', 'submit_guess', 'submit_word', 'wait_for_events']);
 
   const stateResult = await client.callTool({name: 'get_state', arguments: {}});
   assert.equal(stateResult.isError ?? false, false);
@@ -334,6 +437,10 @@ test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events
   const earlyReady = await client.callTool({name: 'mark_ready', arguments: {}});
   assert.equal(earlyReady.isError, true);
   assert.match(earlyReady.content[0].text, /准备阶段|画手/);
+
+  const earlyWord = await client.callTool({name: 'submit_word', arguments: {word: '猫在弹钢琴'}});
+  assert.equal(earlyWord.isError, true);
+  assert.match(earlyWord.content[0].text, /起始词|收集/);
 
   const earlyBanter = await client.callTool({name: 'send_banter', arguments: {targetId: 'someone', text: '还不该出现'}});
   assert.equal(earlyBanter.isError, true);
