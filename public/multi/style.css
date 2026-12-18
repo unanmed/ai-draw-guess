@@ -258,7 +258,29 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 #banterButton { padding: 8px 14px; }
 .word-form-note { color: var(--muted); font-size: 0.8rem; }
 
-/* Relay results */
+/* Relay review + results */
+.relay-review-panel { display: grid; gap: 12px; }
+.relay-review-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.relay-review-head h2 { font-size: 1.05rem; }
+.relay-review-origin { background: #fff7e8; border: 1px solid #f1d58a; border-radius: 10px; padding: 8px 10px; font-weight: 700; }
+.relay-vote-controls { display: grid; gap: 8px; margin-top: 12px; }
+.relay-vote-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.relay-vote-buttons button { padding: 8px 14px; }
+.relay-vote-note { color: var(--muted); font-size: 0.84rem; }
+.relay-verdict {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #e9f5ee;
+  color: #155b3a;
+  font-weight: 700;
+}
+.relay-verdict.failed { background: #fdeaea; color: #9c2f22; }
+.relay-verdict.pending { background: #eef3ff; color: #1e4fa8; }
+.relay-review-summary { margin: 8px 0; padding: 8px 10px; border-radius: 10px; background: #f6f1e6; font-size: 0.86rem; }
+.relay-review-summary strong { display: block; margin-bottom: 3px; }
+.relay-verdict-list { margin: 5px 0 0; padding-left: 18px; color: var(--muted); font-size: 0.82rem; }
+
 .relay-chain-card {
   background: #fff;
   border: 1px solid var(--line);

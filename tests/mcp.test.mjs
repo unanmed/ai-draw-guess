@@ -296,6 +296,61 @@ test('MCP 桥接：传画接龙自定义起始词、画图、看图猜词与最�
   host.send({type: 'submit_guess', reqId: 6, text: '另一个接力词'});
   const hostGuessAck = await host.waitFor('ack', msg => msg.reqId === 6);
   assert.equal(hostGuessAck.relay, true);
+  await host.waitFor('state', state => state.room.phase === 'relay-review' && state.relay.review.stage === 'pass-vote');
+
+  // 第 1 条链：末棒猜词与原词不同 → 全员过关投票 → 通过 → 斗嘴 → 下一条链
+  const voteOneEvents = await waitBridgeEvent(bridge, event => event.type === 'relay_vote_start');
+  const voteOne = voteOneEvents.find(event => event.type === 'relay_vote_start');
+  assert.equal(voteOne.voteKind, 'pass');
+  assert.equal(voteOne.chainNumber, 1);
+  assert.equal(voteOne.totalChains, 2);
+  const reviewState = summarizeState(bridge.state);
+  assert.equal(reviewState.relay.review.stage, 'pass-vote');
+  assert.equal(reviewState.relay.review.chain.steps.length, 2);
+  const voteSheet = bridge.getCanvas();
+  assert.equal(voteSheet.meta.relayReview, true);
+  assert.equal(voteSheet.meta.chainNumber, 1);
+  assert.equal(voteSheet.meta.drawingCount, 1);
+  assert.equal(pngBuffer(voteSheet.base64).toString('hex', 0, 8), '89504e470d0a1a0a');
+  const voteAck = await bridge.request({type: 'submit_relay_vote', kind: 'pass', pass: true, reason: '核心意思还在'});
+  assert.equal(voteAck.ok, true);
+  assert.equal(voteAck.relay, true);
+  assert.equal(voteAck.status, 'submitted');
+  host.send({type: 'submit_relay_vote', reqId: 7, kind: 'pass', pass: true});
+  const hostVoteAck = await host.waitFor('ack', msg => msg.reqId === 7);
+  assert.equal(hostVoteAck.ok, true);
+  const resultOneEvents = await waitBridgeEvent(bridge, event => event.type === 'relay_result');
+  const resultOne = resultOneEvents.find(event => event.type === 'relay_result');
+  assert.equal(resultOne.chainNumber, 1);
+  assert.equal(resultOne.verdict.passed, true);
+  assert.equal(resultOne.verdict.yes, 2);
+  const banterOneEvents = await waitBridgeEvent(bridge, event => event.type === 'banter_start');
+  const banterOne = banterOneEvents.find(event => event.type === 'banter_start');
+  assert.equal(banterOne.chainIndex, 0);
+  assert.ok(banterOne.review);
+  await host.waitFor('state', state => state.room.phase === 'banter' && state.relay.review.chainIndex === 0);
+  await bridge.request({type: 'finish_banter'});
+  host.send({type: 'finish_banter', reqId: 8});
+  await host.waitFor('ack', msg => msg.reqId === 8);
+
+  // 第 2 条链同样投票通过并斗嘴
+  const voteTwoEvents = await waitBridgeEvent(bridge, event =>
+    event.type === 'relay_vote_start' && event.chainNumber === 2);
+  const voteTwo = voteTwoEvents.find(event => event.type === 'relay_vote_start' && event.chainNumber === 2);
+  assert.equal(voteTwo.voteKind, 'pass');
+  await host.waitFor('state', state => state.room.phase === 'relay-review' && state.relay.review.chainIndex === 1 && state.relay.review.stage === 'pass-vote');
+  await bridge.request({type: 'submit_relay_vote', kind: 'pass', pass: true});
+  host.send({type: 'submit_relay_vote', reqId: 9, kind: 'pass', pass: true});
+  await host.waitFor('ack', msg => msg.reqId === 9);
+  const resultTwoEvents = await waitBridgeEvent(bridge, event =>
+    event.type === 'relay_result' && event.chainNumber === 2);
+  const resultTwo = resultTwoEvents.find(event => event.type === 'relay_result' && event.chainNumber === 2);
+  assert.equal(resultTwo.verdict.passed, true);
+  await waitBridgeEvent(bridge, event => event.type === 'banter_start' && event.chainIndex === 1);
+  await host.waitFor('state', state => state.room.phase === 'banter' && state.relay.review.chainIndex === 1);
+  await bridge.request({type: 'finish_banter'});
+  host.send({type: 'finish_banter', reqId: 10});
+  await host.waitFor('ack', msg => msg.reqId === 10);
 
   await host.waitFor('state', state => state.room.phase === 'finished');
   const finishEvents = await waitBridgeEvent(bridge, event => event.type === 'relay_finish');
@@ -309,6 +364,8 @@ test('MCP 桥接：传画接龙自定义起始词、画图、看图猜词与最�
     assert.equal(chain.steps[0].shapeCount, 1);
     assert.equal(chain.steps[1].kind, 'guess');
     assert.ok(chain.steps[1].text);
+    assert.equal(chain.review.verdict.passed, true);
+    assert.equal(chain.review.passVotes.length, 2);
   }
 });
 
@@ -406,7 +463,7 @@ test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events
   await client.connect(transport);
   const tools = await client.listTools();
   const names = tools.tools.map(tool => tool.name).sort();
-  assert.deepEqual(names, ['change_room', 'finish_banter', 'get_canvas', 'get_state', 'mark_ready', 'send_banter', 'submit_drawing', 'submit_guess', 'submit_word', 'wait_for_events']);
+  assert.deepEqual(names, ['change_room', 'finish_banter', 'get_canvas', 'get_state', 'mark_ready', 'send_banter', 'submit_drawing', 'submit_guess', 'submit_relay_vote', 'submit_word', 'wait_for_events']);
 
   const stateResult = await client.callTool({name: 'get_state', arguments: {}});
   assert.equal(stateResult.isError ?? false, false);
@@ -441,6 +498,10 @@ test('MCP stdio 服务：工具列表、get_state、get_canvas、wait_for_events
   const earlyWord = await client.callTool({name: 'submit_word', arguments: {word: '猫在弹钢琴'}});
   assert.equal(earlyWord.isError, true);
   assert.match(earlyWord.content[0].text, /起始词|收集/);
+
+  const earlyVote = await client.callTool({name: 'submit_relay_vote', arguments: {kind: 'pass', pass: true}});
+  assert.equal(earlyVote.isError, true);
+  assert.match(earlyVote.content[0].text, /评议|投票/);
 
   const earlyBanter = await client.callTool({name: 'send_banter', arguments: {targetId: 'someone', text: '还不该出现'}});
   assert.equal(earlyBanter.isError, true);

@@ -28,6 +28,35 @@ function relayRoutes(ids) {
   return rows.map(r => columns.map(c => people[(r + c) % ids.length]));
 }
 
+function tallyPassVotes(votes) {
+  const values = Object.values(votes || {});
+  const cast = values.filter(vote => vote.status === 'submitted');
+  const yes = cast.filter(vote => vote.pass).length;
+  const no = cast.length - yes;
+  return {
+    yes,
+    no,
+    abstained: values.filter(vote => vote.status === 'abstained').length,
+    passed: cast.length ? yes > no : null,
+    automatic: false
+  };
+}
+
+function tallyCulpritVotes(votes) {
+  const counts = {};
+  for (const vote of Object.values(votes || {})) {
+    if (vote.status === 'submitted' && vote.targetId) {
+      counts[vote.targetId] = (counts[vote.targetId] || 0) + 1;
+    }
+  }
+  const highest = Math.max(0, ...Object.values(counts));
+  return {
+    counts,
+    highest,
+    winners: highest ? Object.keys(counts).filter(id => counts[id] === highest) : []
+  };
+}
+
 const MAX_PLAYERS_HARD_LIMIT = 16;
 const MAX_NAME_LENGTH = 20;
 const MAX_MESSAGE_HISTORY = 100;
@@ -112,6 +141,8 @@ export class Room {
     banterMaxMessages = 3,
     relayAdvanceDelayMs = 1200,
     relayStageTimeoutMs = 0,
+    relayReviewDelayMs = 5000,
+    relayVoteTimeoutMs = 90000,
     now = () => Date.now(),
     onChange = null
   } = {}) {
@@ -123,6 +154,8 @@ export class Room {
     this.banterMaxMessages = banterMaxMessages;
     this.relayAdvanceDelayMs = relayAdvanceDelayMs;
     this.relayStageTimeoutMs = relayStageTimeoutMs;
+    this.relayReviewDelayMs = relayReviewDelayMs;
+    this.relayVoteTimeoutMs = relayVoteTimeoutMs;
     this.now = now;
     this.onChange = onChange;
 
@@ -134,6 +167,8 @@ export class Room {
     this.relay = null;
     this.relayAdvanceTimer = null;
     this.relayStageTimer = null;
+    this.relayReviewTimer = null;
+    this.relayVoteTimer = null;
 
     this.order = [];
     this.deck = [];
@@ -179,7 +214,9 @@ export class Room {
     clearTimeout(this.banterTimer);
     clearTimeout(this.relayAdvanceTimer);
     clearTimeout(this.relayStageTimer);
-    this.turnTimer = this.hintTimer = this.nextTimer = this.prepareTimer = this.banterTimer = this.relayAdvanceTimer = this.relayStageTimer = null;
+    clearTimeout(this.relayReviewTimer);
+    clearTimeout(this.relayVoteTimer);
+    this.turnTimer = this.hintTimer = this.nextTimer = this.prepareTimer = this.banterTimer = this.relayAdvanceTimer = this.relayStageTimer = this.relayReviewTimer = this.relayVoteTimer = null;
   }
 
   touch() {
@@ -307,6 +344,16 @@ export class Room {
     const noHuman = !this.hasConnectedHuman();
     this.changed();
     if (!noHuman && this.phase === 'banter') this.maybeFinishBanter();
+    if (!noHuman && this.phase === 'relay-review' && this.relay?.review &&
+        ['pass-vote', 'culprit-vote'].includes(this.relay.review.stage)) {
+      const review = this.relay.review;
+      const votes = review.stage === 'pass-vote' ? review.passVotes : review.culpritVotes;
+      if (votes?.[playerId]?.status === 'waiting') {
+        votes[playerId] = {status: 'abstained', reason: '掉线弃权'};
+        this.changed();
+        this.settleRelayReviewVotes();
+      }
+    }
     return {removed: false, empty: noHuman};
   }
 
@@ -373,6 +420,8 @@ export class Room {
     this.shapes = [];
     this.revision++;
     this.messages = [];
+    this.relayReviewTimer = null;
+    this.relayVoteTimer = null;
 
     for (const player of this.players.values()) {
       player.score = 0;
@@ -398,7 +447,9 @@ export class Room {
           submittedWords: new Map(),
           chains: [],
           tasks: new Map(),
-          stage: -1
+          stage: -1,
+          reviews: [],
+          review: null
         };
         this.phase = 'relay-word';
         this.addMessage('system', {text: '先想一个词：每位玩家提交一个起始词（不计入接龙棒次）'});
@@ -416,6 +467,8 @@ export class Room {
         submittedWords: new Map(),
         stage: -1,
         tasks: new Map(),
+        reviews: [],
+        review: null,
         chains: routes.map((route, index) => ({
           id: randomUUID(),
           ownerId: route[0],
@@ -576,17 +629,266 @@ export class Room {
     this.relayStageTimer = null;
     const nextStage = this.relay.stage + 1;
     if (nextStage >= this.relay.totalStages) {
-      this.finishRelay();
+      this.beginRelayReview(0);
       return;
     }
     this.beginRelayStage(nextStage);
   }
 
   finishRelay() {
-    if (this.phase !== 'relay' || !this.relay) return;
+    if (!this.relay || !['relay', 'relay-review', 'banter'].includes(this.phase)) return;
     this.clearTimers();
     this.phase = 'finished';
+    this.relay.review = null;
     this.addMessage('system', {text: '接龙完成！已展开所有接龙链。'});
+    this.changed();
+  }
+
+  resetRelayVotes() {
+    const votes = {};
+    for (const player of this.players.values()) {
+      votes[player.id] = player.connected
+        ? {status: 'waiting'}
+        : {status: 'abstained', reason: '掉线弃权'};
+    }
+    return votes;
+  }
+
+  armRelayVoteTimer() {
+    clearTimeout(this.relayVoteTimer);
+    this.relayVoteTimer = null;
+    if (!(this.relayVoteTimeoutMs > 0)) return;
+    this.relayVoteTimer = setTimeout(() => {
+      this.relayVoteTimer = null;
+      if (this.phase === 'relay-review' && this.relay?.review &&
+          ['pass-vote', 'culprit-vote'].includes(this.relay.review.stage)) {
+        this.abstainPendingRelayVotes('投票超时，未投票记为弃权');
+        this.settleRelayReviewVotes();
+      }
+    }, this.relayVoteTimeoutMs);
+    this.relayVoteTimer.unref?.();
+  }
+
+  abstainPendingRelayVotes(reason) {
+    const review = this.relay?.review;
+    if (!review) return;
+    const votes = review.stage === 'pass-vote'
+      ? review.passVotes
+      : review.stage === 'culprit-vote'
+        ? review.culpritVotes
+        : null;
+    if (!votes) return;
+    for (const [id, vote] of Object.entries(votes)) {
+      if (vote.status === 'waiting') votes[id] = {status: 'abstained', reason};
+    }
+  }
+
+  beginRelayReview(chainIndex) {
+    if (!this.relay || !this.relay.chains[chainIndex]) return;
+    this.clearTimers();
+    const chain = this.relay.chains[chainIndex];
+    const last = chain.steps[chain.steps.length - 1];
+    const automatic = Boolean(last && last.kind === 'guess' && !last.skipped && last.text === chain.answer);
+    const review = {
+      chainIndex,
+      chainId: chain.id,
+      automatic,
+      stage: automatic ? 'result' : 'pass-vote',
+      passVotes: null,
+      culpritVotes: null,
+      verdict: automatic ? {yes: 0, no: 0, abstained: 0, passed: true, automatic: true} : null,
+      culprits: null,
+      startedAt: this.now()
+    };
+    this.relay.reviews[chainIndex] = review;
+    this.relay.review = review;
+    this.banterStartedAt = 0;
+    this.banterEndsAt = 0;
+    this.banterCounts = new Map();
+    this.banterDone = new Set();
+    this.banterPassive = new Map();
+    this.phase = 'relay-review';
+    const owner = this.relay.names?.[chain.ownerId] || this.players.get(chain.ownerId)?.name || '';
+    this.addMessage('system', {
+      text: `第 ${chainIndex + 1}/${this.relay.chains.length} 条链评议 · ${owner} 的接龙 · 原题「${chain.answer}」`
+    });
+    if (automatic) {
+      this.addMessage('system', {text: `第 ${chainIndex + 1} 条链首尾词完全一致，免投票通过！`});
+      this.finalizeRelayReview();
+      return;
+    }
+    review.passVotes = this.resetRelayVotes();
+    this.addMessage('system', {text: `第 ${chainIndex + 1} 条链首尾不一致，进入过关投票：这条链过不过？`});
+    this.armRelayVoteTimer();
+    this.changed();
+  }
+
+  submitRelayVote(playerId, payload = {}) {
+    const player = this.getPlayer(playerId);
+    if (this.phase !== 'relay-review' || !this.relay?.review) {
+      throw fail('BAD_PHASE', '当前不在接龙评议投票阶段。');
+    }
+    const review = this.relay.review;
+    const voteKind = review.stage === 'pass-vote' ? 'pass' : review.stage === 'culprit-vote' ? 'culprit' : null;
+    if (!voteKind) throw fail('BAD_PHASE', '当前不在投票阶段。');
+    if (payload.kind && payload.kind !== voteKind) {
+      throw fail('BAD_VOTE', voteKind === 'pass' ? '现在需要投“这条链过不过”。' : '现在需要投“最大害群之马”。');
+    }
+    const votes = voteKind === 'pass' ? review.passVotes : review.culpritVotes;
+    const existing = votes?.[playerId];
+    if (!existing) throw fail('NO_VOTER', '你没有参与这次投票。');
+    if (existing.status !== 'waiting') throw fail('ALREADY_VOTED', '你已经投过票了。');
+
+    const reasonText = typeof payload.reason === 'string'
+      ? payload.reason.replace(/\s+/g, ' ').trim().slice(0, 120)
+      : '';
+    if (payload.abstain) {
+      votes[playerId] = {status: 'abstained', ...(reasonText ? {reason: reasonText} : {})};
+    } else if (voteKind === 'pass') {
+      if (typeof payload.pass !== 'boolean') throw fail('BAD_VOTE', '过关投票必须选择通过或不通过。');
+      votes[playerId] = {
+        status: 'submitted',
+        pass: payload.pass,
+        ...(reasonText ? {reason: reasonText} : {})
+      };
+    } else {
+      const chain = this.relay.chains[review.chainIndex];
+      if (typeof payload.targetId !== 'string' || !chain.route.includes(payload.targetId)) {
+        throw fail('BAD_VOTE', '害群之马只能投本链路线中的一位玩家。');
+      }
+      votes[playerId] = {
+        status: 'submitted',
+        targetId: payload.targetId,
+        ...(reasonText ? {reason: reasonText} : {})
+      };
+    }
+    const allDone = Object.values(votes).every(vote => vote.status !== 'waiting');
+    if (allDone) {
+      this.settleRelayReviewVotes();
+    } else {
+      this.changed();
+    }
+    return {relay: true, review: true, kind: voteKind, status: votes[playerId].status};
+  }
+
+  settleRelayReviewVotes() {
+    const review = this.relay?.review;
+    if (!review) return;
+    clearTimeout(this.relayVoteTimer);
+    this.relayVoteTimer = null;
+    if (review.stage === 'pass-vote') {
+      const verdict = tallyPassVotes(review.passVotes);
+      review.verdict = verdict;
+      this.addMessage('system', {
+        text: `第 ${review.chainIndex + 1} 条链过关投票：${verdict.yes} 通过 / ${verdict.no} 不通过 / ${verdict.abstained} 弃权`
+      });
+      if (verdict.passed === false) {
+        review.stage = 'culprit-vote';
+        review.culpritVotes = this.resetRelayVotes();
+        this.addMessage('system', {text: `第 ${review.chainIndex + 1} 条链未通过，进入害群之马投票：谁是最大害群之马？`});
+        this.armRelayVoteTimer();
+        this.changed();
+        return;
+      }
+    } else if (review.stage === 'culprit-vote') {
+      review.culprits = tallyCulpritVotes(review.culpritVotes);
+      this.addMessage('system', {
+        text: `第 ${review.chainIndex + 1} 条链害群之马投票结束`
+      });
+    }
+    this.finalizeRelayReview();
+  }
+
+  reviewVerdictText(review) {
+    if (!review) return '';
+    if (review.verdict?.automatic) return '首尾词完全一致，免投票通过';
+    if (review.verdict?.passed === true) {
+      return `投票通过（${review.verdict.yes} 通过 / ${review.verdict.no} 不通过 / ${review.verdict.abstained} 弃权）`;
+    }
+    if (review.verdict?.passed === false) {
+      return `投票未通过（${review.verdict.yes} 通过 / ${review.verdict.no} 不通过 / ${review.verdict.abstained} 弃权）`;
+    }
+    if (review.verdict) return '无有效票，无法判定';
+    return review.stage === 'pass-vote' ? '过关投票中' : '害群之马投票中';
+  }
+
+  finalizeRelayReview() {
+    const review = this.relay?.review;
+    if (!review) return;
+    clearTimeout(this.relayVoteTimer);
+    this.relayVoteTimer = null;
+    review.stage = 'result';
+    let text = this.reviewVerdictText(review);
+    if (review.culprits?.winners?.length) {
+      const names = review.culprits.winners.map(id =>
+        this.relay.names?.[id] || this.players.get(id)?.name || '已离开'
+      );
+      text += ` · 最大害群之马：${names.join('、')}（${review.culprits.highest} 票）`;
+      this.addMessage('system', {
+        text: `第 ${review.chainIndex + 1} 条链最大害群之马：${names.join('、')}（${review.culprits.highest} 票）`
+      });
+    } else if (review.culprits) {
+      text += ' · 害群之马投票无有效票';
+    }
+    this.addMessage('system', {text: `第 ${review.chainIndex + 1} 条链评议结果：${text}`});
+    const hasConnectedAgent = [...this.players.values()].some(player => player.kind === 'agent' && player.connected);
+    if (hasConnectedAgent) {
+      this.beginReviewBanter();
+    } else {
+      this.scheduleRelayReviewNext();
+      this.changed();
+    }
+  }
+
+  scheduleRelayReviewNext() {
+    clearTimeout(this.relayReviewTimer);
+    this.relayReviewTimer = setTimeout(() => {
+      this.relayReviewTimer = null;
+      if (this.phase === 'relay-review' && this.relay?.review?.stage === 'result') {
+        this.advanceRelayReview();
+      }
+    }, this.relayReviewDelayMs);
+    this.relayReviewTimer.unref?.();
+  }
+
+  advanceRelayReview() {
+    if (!this.relay?.review) return;
+    clearTimeout(this.relayReviewTimer);
+    this.relayReviewTimer = null;
+    const nextIndex = this.relay.review.chainIndex + 1;
+    if (nextIndex < this.relay.chains.length) {
+      this.beginRelayReview(nextIndex);
+    } else {
+      this.finishRelay();
+    }
+  }
+
+  beginReviewBanter() {
+    const review = this.relay?.review;
+    if (!review) return;
+    this.clearTimers();
+    const hasConnectedAgent = [...this.players.values()].some(player => player.kind === 'agent' && player.connected);
+    if (!hasConnectedAgent) {
+      this.scheduleRelayReviewNext();
+      this.changed();
+      return;
+    }
+    const now = this.now();
+    this.phase = 'banter';
+    this.banterStartedAt = now;
+    this.banterEndsAt = this.banterTimeoutMs > 0 ? now + this.banterTimeoutMs : 0;
+    this.addMessage('system', {text: `第 ${review.chainIndex + 1} 条链 · 斗嘴模式开启：每位玩家最多 ${this.banterMaxMessages} 条公开消息`});
+    if (this.waitingBanterPlayers().length === 0) {
+      this.endBanter('all_done');
+      return;
+    }
+    if (this.banterTimeoutMs > 0) {
+      this.banterTimer = setTimeout(() => {
+        this.banterTimer = null;
+        if (this.phase === 'banter') this.endBanter('timeout');
+      }, this.banterTimeoutMs);
+      this.banterTimer.unref?.();
+    }
     this.changed();
   }
 
@@ -858,6 +1160,10 @@ export class Room {
     this.banterEndsAt = 0;
     const text = reason === 'timeout' ? '斗嘴时间结束' : reason === 'skipped' ? '房主结束了斗嘴' : '斗嘴结束';
     this.addMessage('system', {text});
+    if (this.mode === 'relay' && this.relay?.review) {
+      this.advanceRelayReview();
+      return;
+    }
     this.advanceAfterBanter();
   }
 
@@ -1088,6 +1394,18 @@ export class Room {
       this.skipCurrentRelayStage();
       return {reason: 'relay_stage_skipped'};
     }
+    if (this.phase === 'relay-review' && this.relay?.review) {
+      const review = this.relay.review;
+      if (review.stage === 'pass-vote' || review.stage === 'culprit-vote') {
+        this.abstainPendingRelayVotes('房主跳过投票，未投票记为弃权');
+        this.settleRelayReviewVotes();
+        return {reason: 'relay_vote_skipped'};
+      }
+      if (review.stage === 'result') {
+        this.advanceRelayReview();
+        return {reason: 'relay_review_skipped'};
+      }
+    }
     if (this.phase === 'banter') {
       this.endBanter('skipped');
       return {reason: 'banter_skipped'};
@@ -1099,9 +1417,115 @@ export class Room {
     return ended.result;
   }
 
+  publicRelayChain(chain, chainIndex) {
+    const nameOf = id => this.relay.names?.[id] || this.players.get(id)?.name || '已离开';
+    return {
+      id: chain.id,
+      chainIndex,
+      ownerId: chain.ownerId,
+      ownerName: nameOf(chain.ownerId),
+      answer: chain.answer,
+      route: chain.route.map(id => ({id, name: nameOf(id)})),
+      steps: chain.steps.map(step => step ? {
+        position: step.position,
+        playerId: step.playerId,
+        playerName: nameOf(step.playerId),
+        kind: step.kind,
+        skipped: Boolean(step.skipped),
+        ...(step.skipReason ? {skipReason: step.skipReason} : {}),
+        ...(step.kind === 'draw'
+          ? {shapes: step.skipped ? [] : structuredClone(step.shapes || [])}
+          : {text: step.skipped ? '' : step.text || ''})
+      } : null)
+    };
+  }
+
+  publicVoteRecords(votes, kind) {
+    if (!votes) return null;
+    const nameOf = id => this.relay.names?.[id] || this.players.get(id)?.name || '已离开';
+    return Object.entries(votes).map(([id, vote]) => ({
+      playerId: id,
+      playerName: nameOf(id),
+      status: vote.status,
+      ...(vote.status === 'submitted'
+        ? kind === 'pass' ? {pass: vote.pass} : {targetId: vote.targetId, targetName: nameOf(vote.targetId)}
+        : {}),
+      ...(vote.reason ? {reason: vote.reason} : {})
+    }));
+  }
+
+  publicRelayReview(review) {
+    if (!review) return null;
+    const nameOf = id => this.relay.names?.[id] || this.players.get(id)?.name || '已离开';
+    return {
+      chainIndex: review.chainIndex,
+      automatic: review.automatic,
+      verdict: review.verdict ? {...review.verdict} : null,
+      culprits: review.culprits ? {
+        highest: review.culprits.highest,
+        winners: review.culprits.winners.map(id => ({id, name: nameOf(id)})),
+        counts: Object.fromEntries(Object.entries(review.culprits.counts || {}).map(([id, count]) => [id, count]))
+      } : null,
+      passVotes: this.publicVoteRecords(review.passVotes, 'pass'),
+      culpritVotes: this.publicVoteRecords(review.culpritVotes, 'culprit')
+    };
+  }
+
+  relayReviewSnapshotFor(playerId) {
+    const review = this.relay?.review;
+    if (!review) return null;
+    const chain = this.relay.chains[review.chainIndex];
+    const nameOf = id => this.relay.names?.[id] || this.players.get(id)?.name || '已离开';
+    const snapshot = {
+      chainIndex: review.chainIndex,
+      totalChains: this.relay.chains.length,
+      stage: review.stage,
+      automatic: review.automatic,
+      chain: this.publicRelayChain(chain, review.chainIndex),
+      verdict: review.verdict ? {...review.verdict} : null,
+      culprits: review.culprits ? {
+        highest: review.culprits.highest,
+        winners: review.culprits.winners.map(id => ({id, name: nameOf(id)})),
+        counts: Object.fromEntries(Object.entries(review.culprits.counts || {}).map(([id, count]) => [id, count]))
+      } : null,
+      vote: null,
+      passVotes: null,
+      culpritVotes: null
+    };
+    if (review.stage === 'pass-vote' || review.stage === 'culprit-vote') {
+      const isPass = review.stage === 'pass-vote';
+      const votes = isPass ? review.passVotes : review.culpritVotes;
+      const mine = votes?.[playerId];
+      snapshot.vote = {
+        kind: isPass ? 'pass' : 'culprit',
+        doneCount: Object.values(votes || {}).filter(vote => vote.status !== 'waiting').length,
+        total: Object.keys(votes || {}).length,
+        targets: isPass ? null : chain.route.map(id => ({id, name: nameOf(id)})),
+        you: mine ? {
+          status: mine.status,
+          ...(mine.status === 'submitted'
+            ? isPass ? {pass: mine.pass} : {targetId: mine.targetId, targetName: nameOf(mine.targetId)}
+            : {}),
+          ...(mine.reason ? {reason: mine.reason} : {})
+        } : null
+      };
+    } else if (review.stage === 'result') {
+      snapshot.passVotes = this.publicVoteRecords(review.passVotes, 'pass');
+      snapshot.culpritVotes = this.publicVoteRecords(review.culpritVotes, 'culprit');
+    }
+    return snapshot;
+  }
+
   relaySnapshotFor(playerId) {
     if (!this.relay) return null;
     const nameOf = id => this.relay.names?.[id] || this.players.get(id)?.name || '已离开';
+    if (this.relay.review && (this.phase === 'relay-review' || this.phase === 'banter')) {
+      return {
+        source: this.relay.source,
+        totalStages: this.relay.totalStages,
+        review: this.relayReviewSnapshotFor(playerId)
+      };
+    }
     if (this.phase === 'relay-word') {
       const word = this.relay.submittedWords.get(playerId);
       return {
@@ -1141,23 +1565,9 @@ export class Room {
       return {
         source: this.relay.source,
         totalStages: this.relay.totalStages,
-        chains: this.relay.chains.map(chain => ({
-          id: chain.id,
-          ownerId: chain.ownerId,
-          ownerName: nameOf(chain.ownerId),
-          answer: chain.answer,
-          route: chain.route.map(id => ({id, name: nameOf(id)})),
-          steps: chain.steps.map(step => step ? {
-            position: step.position,
-            playerId: step.playerId,
-            playerName: nameOf(step.playerId),
-            kind: step.kind,
-            skipped: Boolean(step.skipped),
-            ...(step.skipReason ? {skipReason: step.skipReason} : {}),
-            ...(step.kind === 'draw'
-              ? {shapes: step.skipped ? [] : structuredClone(step.shapes || [])}
-              : {text: step.skipped ? '' : step.text || ''})
-          } : null)
+        chains: this.relay.chains.map((chain, index) => ({
+          ...this.publicRelayChain(chain, index),
+          review: this.publicRelayReview(this.relay.reviews?.[index])
         }))
       };
     }

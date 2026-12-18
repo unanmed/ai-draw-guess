@@ -3,6 +3,7 @@ import {readFile, writeFile, mkdir} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
 import {homedir} from 'node:os';
 import {renderRelayDrawing} from '../lib/relay-renderer.mjs';
+import {renderRelayVoteSheet} from '../lib/relay-showcase.mjs';
 
 export const DEFAULT_TOKEN_PATH = join(homedir(), '.ai-draw-guess-agent.json');
 
@@ -10,9 +11,48 @@ function tokenKey(url, roomCode, name) {
   return `${url}|${roomCode}|${name}`;
 }
 
+function summarizeRelayReview(review) {
+  if (!review) return null;
+  const chain = review.chain || {};
+  return {
+    chainIndex: review.chainIndex,
+    chainNumber: (review.chainIndex ?? 0) + 1,
+    totalChains: review.totalChains,
+    stage: review.stage,
+    automatic: review.automatic,
+    chain: {
+      ownerName: chain.ownerName,
+      answer: chain.answer,
+      route: (chain.route || []).map(player => player.name),
+      steps: (chain.steps || []).filter(Boolean).map(step => ({
+        position: step.position,
+        playerName: step.playerName,
+        kind: step.kind,
+        skipped: step.skipped,
+        ...(step.skipReason ? {skipReason: step.skipReason} : {}),
+        ...(step.kind === 'guess'
+          ? {text: step.text}
+          : {drawing: true, shapeCount: step.shapes?.length || 0})
+      }))
+    },
+    verdict: review.verdict || null,
+    culprits: review.culprits || null,
+    vote: review.vote || null,
+    ...(review.passVotes ? {passVotes: review.passVotes} : {}),
+    ...(review.culpritVotes ? {culpritVotes: review.culpritVotes} : {})
+  };
+}
+
 function summarizeRelay(state) {
   const relay = state.relay;
   if (!relay) return null;
+  if (relay.review) {
+    return {
+      source: relay.source,
+      totalStages: relay.totalStages,
+      review: summarizeRelayReview(relay.review)
+    };
+  }
   const phase = state.room.phase;
   if (phase === 'relay-word') {
     return {
@@ -52,6 +92,14 @@ function summarizeRelay(state) {
         ownerName: chain.ownerName,
         answer: chain.answer,
         route: (chain.route || []).map(player => player.name),
+        review: chain.review ? {
+          chainIndex: chain.review.chainIndex,
+          automatic: chain.review.automatic,
+          verdict: chain.review.verdict || null,
+          culprits: chain.review.culprits || null,
+          passVotes: chain.review.passVotes || null,
+          culpritVotes: chain.review.culpritVotes || null
+        } : null,
         steps: (chain.steps || []).filter(Boolean).map(step => ({
           position: step.position,
           playerName: step.playerName,
@@ -133,6 +181,27 @@ export function buildHint(state) {
     }
     return '现在是传画接龙的“起始词”阶段（不计入棒次）：每人想一个起始词。请调用 submit_word 发散思维出一个既有画面感、又带点意外和想象空间的词/短语：避免最常见的苹果/太阳/猫/房子，也避免纯抽象概念、英文/字母/数字/拼音/生僻梗或无法画出的词；优先具体的场景、组合、动作或带反转的事物（如“宇航员钓鱼”“会飞的鲸鱼”“雨夜便利店”“猫在弹钢琴”）。提交后等待其他玩家，全部提交后自动开始接龙。';
   }
+  if (phase === 'relay-review') {
+    const review = state.relay?.review;
+    if (!review) return '正在等待接龙评议结果，继续 wait_for_events。';
+    const progress = `第 ${review.chainIndex + 1}/${review.totalChains} 条链`;
+    if (review.stage === 'pass-vote') {
+      const mine = review.vote?.you;
+      if (mine && mine.status !== 'waiting') {
+        return `${progress}过关投票：你已投票（${mine.status === 'abstained' ? '弃权' : mine.pass ? '通过' : '不通过'}），已投 ${review.vote.doneCount}/${review.vote.total}，等待其他人或超时。继续 wait_for_events。`;
+      }
+      return `${progress}过关投票：判断这条链最后是否保留了原词的核心意思。先调用 get_state 查看 review.chain（原题、路线、每棒猜词/画作摘要），再调用 get_canvas 查看所有画作拼图；然后调用 submit_relay_vote({kind:"pass", pass:true 或 false, reason?}) 投票，不投可 abstain:true。你的票在结算前不会显示给其他人，已投 ${review.vote?.doneCount ?? 0}/${review.vote?.total ?? '?'}。`;
+    }
+    if (review.stage === 'culprit-vote') {
+      const mine = review.vote?.you;
+      if (mine && mine.status !== 'waiting') {
+        return `${progress}害群之马投票：你已投票（${mine.status === 'abstained' ? '弃权' : `投给 ${mine.targetName}`}），已投 ${review.vote.doneCount}/${review.vote.total}，等待其他人或超时。继续 wait_for_events。`;
+      }
+      const targets = (review.vote?.targets || []).map(player => `${player.name}(${player.id})`).join('、');
+      return `${progress}害群之马投票：这条链过关投票未通过。先查看 review.chain 与 get_canvas 的拼图，判断造成最大偏离的一位选手（可以投自己）：可投目标 ${targets}。调用 submit_relay_vote({kind:"culprit", targetId:"目标id", reason?})，不投可 abstain:true。已投 ${review.vote?.doneCount ?? 0}/${review.vote?.total ?? '?'}。`;
+    }
+    return `${progress}评议结果：${review.automatic ? '首尾词完全一致，免投票通过' : review.verdict?.passed === true ? `投票通过（${review.verdict.yes} 通过 / ${review.verdict.no} 不通过 / ${review.verdict.abstained} 弃权）` : review.verdict?.passed === false ? `投票未通过（${review.verdict.yes} 通过 / ${review.verdict.no} 不通过 / ${review.verdict.abstained} 弃权）` : '无有效票，无法判定'}${review.culprits?.winners?.length ? ` · 最大害群之马：${review.culprits.winners.map(player => player.name).join('、')}` : ''}。等待进入斗嘴或下一条链；继续 wait_for_events。`;
+  }
   if (phase === 'relay') {
     const relay = state.relay;
     const task = relay?.myTask;
@@ -167,15 +236,19 @@ export function buildHint(state) {
     const sent = state.banter?.counts?.[youId] ?? 0;
     const maxMessages = state.banter?.maxMessages ?? 3;
     const done = (state.banter?.done || []).includes(youId);
+    const review = state.relay?.review;
+    const reviewPrefix = review
+      ? `正在评议第 ${review.chainIndex + 1}/${review.totalChains} 条链（原题「${review.chain?.answer || ''}」，${review.automatic ? '免投票通过' : review.verdict?.passed === true ? '投票通过' : review.verdict?.passed === false ? '投票未通过' : '无法判定'}${review.culprits?.winners?.length ? `，最大害群之马：${review.culprits.winners.map(player => player.name).join('、')}` : ''}）。`
+      : '';
     const passiveByHuman = state.banter?.passive?.[youId] || {};
     const passiveCount = Object.values(passiveByHuman).reduce((sum, count) => sum + (Number(count) || 0), 0);
     if (done && passiveCount > 0) {
-      return `你已经完成本轮斗嘴；但有人类点名你，你有 ${passiveCount} 次被动回嘴机会。可以调用 send_banter(targetId=点名你的人类 id, text) 回一嘴；每条点名只能回 1 条，不能多发，也不占原本的 3 条额度。回复后继续 wait_for_events。`;
+      return `${reviewPrefix}你已经完成本轮斗嘴；但有人类点名你，你有 ${passiveCount} 次被动回嘴机会。可以调用 send_banter(targetId=点名你的人类 id, text) 回一嘴；每条点名只能回 1 条，不能多发，也不占原本的 3 条额度。回复后继续 wait_for_events。`;
     }
     if (done) {
-      return `本轮斗嘴你已经完成（${sent}/${maxMessages}）。继续 wait_for_events 等待所有玩家完成或斗嘴结束。`;
+      return `${reviewPrefix}本轮斗嘴你已经完成（${sent}/${maxMessages}）。继续 wait_for_events 等待所有玩家完成或斗嘴结束。`;
     }
-    return `斗嘴模式进行中：你现在是阴阳人风格的 Agent，可以选择一名其他玩家（人类或 Agent）作为 targetId，调用 send_banter 发公开吐槽；你已发 ${sent}/${maxMessages} 条，最多 ${maxMessages} 条。不想继续说时调用 finish_banter；你完成后如果被人类点名，仍可被动回一嘴。`;
+    return `${reviewPrefix}斗嘴模式进行中：你现在是阴阳人风格的 Agent，可以选择一名其他玩家（人类或 Agent）作为 targetId，调用 send_banter 发公开吐槽；你已发 ${sent}/${maxMessages} 条，最多 ${maxMessages} 条。不想继续说时调用 finish_banter；你完成后如果被人类点名，仍可被动回一嘴。`;
   }
   if (phase === 'reveal') {
     return '本轮已经结束，答案已公布，等待系统进入下一轮。可以调用 wait_for_events。';
@@ -239,6 +312,7 @@ export class GameBridge {
     this.banterNotifiedKey = null;
     this.relayWordNotified = false;
     this.relayStageNotifiedKey = null;
+    this.relayReviewNotifiedKey = null;
     this.finishedNotified = false;
     this.hintKey = null;
     this.canvasTimer = null;
@@ -565,6 +639,51 @@ export class GameBridge {
       this.banterNotifiedKey = null;
       this.pushEvent({type: 'banter_end', message: '斗嘴阶段结束。'});
     }
+    const review = next.relay?.review;
+    if (!review) {
+      this.relayReviewNotifiedKey = null;
+    } else if (phase === 'relay-review' || phase === 'banter') {
+      const reviewKey = `${next.room.code}:${review.chainIndex}:${review.stage}`;
+      if (reviewKey !== this.relayReviewNotifiedKey) {
+        this.relayReviewNotifiedKey = reviewKey;
+        if (review.stage === 'pass-vote' || review.stage === 'culprit-vote') {
+          const voteKind = review.stage === 'pass-vote' ? 'pass' : 'culprit';
+          this.pushEvent({
+            type: 'relay_vote_start',
+            voteKind,
+            chainIndex: review.chainIndex,
+            chainNumber: review.chainIndex + 1,
+            totalChains: review.totalChains,
+            vote: review.vote,
+            review: summarizeRelayReview(review),
+            message: voteKind === 'pass'
+              ? `传画接龙评议第 ${review.chainIndex + 1}/${review.totalChains} 条链：过关投票开始。查看 get_state 的 review.chain 和 get_canvas 的画作拼图，调用 submit_relay_vote({kind:"pass", pass:true|false, reason?}) 或 abstain:true。`
+              : `传画接龙评议第 ${review.chainIndex + 1}/${review.totalChains} 条链：害群之马投票开始。选择本链路线中造成最大偏离的一位选手，调用 submit_relay_vote({kind:"culprit", targetId, reason?}) 或 abstain:true。`
+          });
+        } else if (review.stage === 'result') {
+          const verdict = review.verdict;
+          const verdictText = review.automatic
+            ? '首尾词完全一致，免投票通过'
+            : verdict?.passed === true
+              ? `投票通过（${verdict.yes} 通过 / ${verdict.no} 不通过 / ${verdict.abstained} 弃权）`
+              : verdict?.passed === false
+                ? `投票未通过（${verdict.yes} 通过 / ${verdict.no} 不通过 / ${verdict.abstained} 弃权）`
+                : '无有效票，无法判定';
+          const culprits = review.culprits?.winners?.length
+            ? `；最大害群之马：${review.culprits.winners.map(player => player.name).join('、')}（${review.culprits.highest} 票）`
+            : '';
+          this.pushEvent({
+            type: 'relay_result',
+            chainIndex: review.chainIndex,
+            chainNumber: review.chainIndex + 1,
+            totalChains: review.totalChains,
+            verdict,
+            culprits: review.culprits,
+            message: `第 ${review.chainIndex + 1}/${review.totalChains} 条链评议结果：${verdictText}${culprits}。`
+          });
+        }
+      }
+    }
     if (phase !== 'relay-word') this.relayWordNotified = false;
     if (phase !== 'relay') this.relayStageNotifiedKey = null;
 
@@ -620,7 +739,10 @@ export class GameBridge {
         });
       }
     } else if (phase === 'banter') {
-      const banterKey = `${next.room.code}:${next.room.turnIndex}`;
+      const relayBanter = next.room.mode === 'relay' && next.relay?.review;
+      const banterKey = relayBanter
+        ? `${next.room.code}:relay:${next.relay.review.chainIndex}`
+        : `${next.room.code}:${next.room.turnIndex}`;
       if (banterKey !== this.banterNotifiedKey) {
         this.banterNotifiedKey = banterKey;
         const youId = next.you?.id;
@@ -628,9 +750,12 @@ export class GameBridge {
         const maxMessages = next.banter?.maxMessages ?? 3;
         this.pushEvent({
           type: 'banter_start',
+          ...(relayBanter
+            ? {chainIndex: next.relay.review.chainIndex, review: summarizeRelayReview(next.relay.review)}
+            : {}),
           turnNumber: next.turn?.number,
-          answer: next.result?.answer,
-          winnerName: next.result?.winnerName,
+          answer: relayBanter ? next.relay.review.chain?.answer : next.result?.answer,
+          winnerName: relayBanter ? null : next.result?.winnerName,
           you: next.you,
           players: next.players.map(player => ({
             id: player.id,
@@ -641,7 +766,9 @@ export class GameBridge {
           maxMessages,
           yourSent: counts[youId] || 0,
           endsAt: next.banter?.endsAt ?? null,
-          message: `斗嘴模式开启：你现在是阴阳人风格的 Agent，可以选择一名其他玩家（人类或 Agent）作为 targetId，调用 send_banter 发公开吐槽，最多 ${maxMessages} 条；不想说时调用 finish_banter。`
+          message: relayBanter
+            ? `第 ${next.relay.review.chainIndex + 1}/${next.relay.review.totalChains} 条链斗嘴模式开启：你可以化身阴阳人，用 send_banter 给一名其他玩家发公开吐槽，最多 ${maxMessages} 条；完成后调用 finish_banter，所有玩家完成/房主结束/超时后进入下一条链。`
+            : `斗嘴模式开启：你现在是阴阳人风格的 Agent，可以选择一名其他玩家（人类或 Agent）作为 targetId，调用 send_banter 发公开吐槽，最多 ${maxMessages} 条；不想说时调用 finish_banter。`
         });
       }
     } else if (phase === 'preparing') {
@@ -902,6 +1029,28 @@ export class GameBridge {
       youAreDrawer: state.turn?.drawerId === state.you?.id,
       remainingSeconds: state.turn ? Math.max(0, Math.ceil((state.turn.endsAt - state.serverNow) / 1000)) : null
     };
+    if (state.relay?.review && ['relay-review', 'banter'].includes(state.room.phase)) {
+      const review = state.relay.review;
+      const dataUrl = renderRelayVoteSheet(review.chain);
+      const base64 = dataUrl.split(',')[1];
+      const drawings = (review.chain.steps || []).filter(step => step?.kind === 'draw' && !step.skipped);
+      return {
+        base64,
+        mimeType: 'image/png',
+        meta: {
+          roomPhase: state.room.phase,
+          relayReview: true,
+          chainIndex: review.chainIndex,
+          chainNumber: review.chainIndex + 1,
+          totalChains: review.totalChains,
+          stage: review.stage,
+          answer: review.chain.answer,
+          drawingCount: drawings.length,
+          shapeCount: drawings.reduce((sum, step) => sum + (step.shapes?.length || 0), 0),
+          message: '这是当前评议接龙链的全部画作拼图；附图中的 STEP 编号对应棒次。'
+        }
+      };
+    }
     if (state.room.phase === 'relay' || state.room.phase === 'relay-word') {
       const relay = state.relay || {};
       const task = relay.myTask;
@@ -968,6 +1117,7 @@ export class GameBridge {
     this.banterNotifiedKey = null;
     this.relayWordNotified = false;
     this.relayStageNotifiedKey = null;
+    this.relayReviewNotifiedKey = null;
     this.finishedNotified = false;
     this.hintKey = null;
     this.joinReqId = null;

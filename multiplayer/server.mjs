@@ -64,6 +64,8 @@ export function createMultiplayerServer({
   banterTimeoutMs = Number(process.env.BANTER_TIMEOUT_MS ?? 90000),
   relayAdvanceDelayMs = Number(process.env.RELAY_ADVANCE_DELAY_MS ?? 1200),
   relayStageTimeoutMs = Number(process.env.RELAY_STAGE_TIMEOUT_MS ?? 0),
+  relayReviewDelayMs = Number(process.env.RELAY_REVIEW_DELAY_MS ?? 5000),
+  relayVoteTimeoutMs = Number(process.env.RELAY_VOTE_TIMEOUT_MS ?? 90000),
   heartbeatMs = Number(process.env.HEARTBEAT_MS ?? 20000),
   staleMs = Number(process.env.STALE_MS ?? 65000),
   tlsCert = process.env.TLS_CERT || '',
@@ -316,6 +318,8 @@ export function createMultiplayerServer({
         banterTimeoutMs: Number.isFinite(banterTimeoutMs) ? banterTimeoutMs : 90000,
         relayAdvanceDelayMs: Number.isFinite(relayAdvanceDelayMs) ? relayAdvanceDelayMs : 1200,
         relayStageTimeoutMs: Number.isFinite(relayStageTimeoutMs) ? relayStageTimeoutMs : 0,
+        relayReviewDelayMs: Number.isFinite(relayReviewDelayMs) ? relayReviewDelayMs : 5000,
+        relayVoteTimeoutMs: Number.isFinite(relayVoteTimeoutMs) ? relayVoteTimeoutMs : 90000,
         onChange: changedRoom => broadcastState(changedRoom)
       });
       rooms.set(code, room);
@@ -395,6 +399,11 @@ export function createMultiplayerServer({
       }
       case 'submit_word': {
         const result = room.submitWord(playerId, msg.word);
+        send(ws, {type: 'ack', reqId, ok: true, ...result});
+        return;
+      }
+      case 'submit_relay_vote': {
+        const result = room.submitRelayVote(playerId, msg);
         send(ws, {type: 'ack', reqId, ok: true, ...result});
         return;
       }

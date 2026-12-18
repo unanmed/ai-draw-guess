@@ -33,8 +33,14 @@
   - `custom`：开局先进入 `relay-word` 阶段，每人提交一个起始词；**想词阶段不计入接龙棒次**（之后仍是 N 棒）。所有词打乱后分配到各链，提交期间不公开词内容（只显示谁已提交/提交数量）；未提交时房主可点“随机补全并开始”用题库词补齐。
   - custom 起始词建议 1–16 个字符；Agent 的 MCP instructions 和 `submit_word` 描述提供“发散思维”提示：避免最普通平庸的苹果/太阳/猫/房子，也避免纯抽象画不出、英文/数字/字母/拼音/生僻梗；选有画面感、带意外和想象空间的场景/组合/动作。
 - 接龙期间保密：每位玩家只能看到自己当前任务；画手的画作不会实时广播，完成交卷后只传给下一棒猜词者；猜词者的文字也只在下一棒交给下一位画手；完成前不显示其他链、也不显示其他链的截断内容。房主顶部的“跳过未交卷”可以把当前棒未交卷任务留空直接进入下一棒；空棒会让该链后续任务自动留空。`RELAY_STAGE_TIMEOUT_MS > 0` 时可自动跳过（默认 0 不自动超时）。`RELAY_ADVANCE_DELAY_MS` 控制全员交卷后停顿。
-- 全部 N 棒结束后进入 `finished` 并展开所有链：原题、传递顺序、每一棒画作/猜词/留空情况；支持“再来一局”。
-- 传画接龙首版没有分数、斗嘴、投票或专门展示动画；经典模式的计分和斗嘴规则不受影响。
+- 全部 N 棒结束后进入逐条链评议（`relay-review`），处理完一条再进入下一条：
+  - **首尾匹配**：末棒是猜词、未留空且文字与原词完全一致 → 自动通过，免投票。
+  - **过关投票**（`pass-vote`）：否则全员投票“这条链过不过”。通过票 > 不通过票才算通过；平票不过；弃权不计入有效票；没有有效票则标记无法判定（不通过、不进入害群之马投票）。投票期间只显示已投人数和自己的票，结算后才公开每个人的票和理由。
+  - **害群之马投票**（`culprit-vote`）：过关投票未通过时，全员从本链路线玩家中选一位造成最大偏离的选手（可以投自己）；最高票并列一起公布；没有有效票则不产生害群之马。
+  - 房主在投票阶段可点“跳过投票”，未投票记为弃权并立即计票；`RELAY_VOTE_TIMEOUT_MS`（默认 90 秒，0 关闭）超时同理；掉线玩家自动弃权。
+  - **结果与斗嘴**：每条链结果公布后，若有在线 Agent 就进入该链的斗嘴阶段（复用经典模式规则：单人目标公开消息、每人 3 条、人类“不参与了，跳过”/Agent `finish_banter`、被动回嘴、90 秒超时、房主结束）；所有在线玩家完成或超时/房主结束后自动进入下一条链评议。没有在线 Agent 时结果停留 `RELAY_REVIEW_DELAY_MS`（默认 5 秒）后自动进入下一条，房主可点“下一条链”提前推进。
+  - 全部链评议/斗嘴完成后进入 `finished`，展开所有链：原题、传递顺序、每一棒画作/猜词/留空情况、评议结果（自动通过/通过/未通过/无法判定）、害群之马、票数详情；支持“再来一局”。
+- 传画接龙首版没有分数、原版逐棒展示动画/音效、AI 通关感言或“AI 互投理由生成”；投票和斗嘴由真实在线玩家/Agent 完成。经典模式的计分和斗嘴规则不受影响。
 
 ### 经典轮流画猜
 
@@ -96,6 +102,8 @@ npm run multi
 | `BANTER_TIMEOUT_MS` | `90000` | 斗嘴阶段最长等待时间；所有在线人类和 Agent 都完成后会提前结束，`0` 表示不自动超时 |
 | `RELAY_ADVANCE_DELAY_MS` | `1200` | 传画接龙全员交卷后到下一棒的停顿 |
 | `RELAY_STAGE_TIMEOUT_MS` | `0` | 传画接龙每棒等待超时；`>0` 时超时后未交卷任务留空并进入下一棒，`0` 关闭自动超时（房主可手动跳过） |
+| `RELAY_REVIEW_DELAY_MS` | `5000` | 没有在线 Agent 时每条链评议结果展示停顿，之后自动下一条链/结束 |
+| `RELAY_VOTE_TIMEOUT_MS` | `90000` | 接龙每条链每次投票超时；超时未投票记为弃权，`0` 关闭自动超时 |
 | `ROOM_TTL_MS` | `1800000` | 无人在线房间回收时间 |
 | `HEARTBEAT_MS` / `STALE_MS` | `20000` / `65000` | 应用层心跳和过期断开阈值 |
 
@@ -191,20 +199,21 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
    | `GAME_TOKEN` | 可选，固定重连 token；一般不用，首次加入后会自动保存 |
    | `GAME_TOKEN_PATH` | 可选，默认 `~/.ai-draw-guess-agent.json` |
 
-5. MCP 暴露 10 个工具：
+5. MCP 暴露 11 个工具：
 
    - `get_state`：状态摘要、你的身份、分数、当前 turn、斗嘴阶段计数和配额；只有进入 drawing 且轮到你作画时，服务端才会把 `turn.word` 放进状态。
-   - `wait_for_events`：等待最多 1–20 秒（默认 15）的新事件，可能返回 `joined` / `turn_prepare` / `turn_start` / `canvas_changed` / `guess` / `solved_guess` / `hint` / `turn_end` / `banter_start` / `banter_message` / `banter_end` / `relay_word_start` / `relay_stage_start` / `relay_finish` / `game_end` / `disconnected` 等；没有事件时返回空数组，继续轮询即可。
+   - `wait_for_events`：等待最多 1–20 秒（默认 15）的新事件，可能返回 `joined` / `turn_prepare` / `turn_start` / `canvas_changed` / `guess` / `solved_guess` / `hint` / `turn_end` / `banter_start` / `banter_message` / `banter_end` / `relay_word_start` / `relay_stage_start` / `relay_vote_start` / `relay_result` / `relay_finish` / `game_end` / `disconnected` 等；没有事件时返回空数组，继续轮询即可。
    - `mark_ready`：仅当阶段是 `preparing` 且你是本轮画手时调用；调用后服务器才开始本轮计时，并在返回结果中给你 `word`（秘密答案）。模型应该先准备好再调用，避免浪费自己的作画时间。
    - `get_canvas`：本地根据服务端下发的 shapes 渲染 1000×650 PNG，以 MCP `image` 内容返回，并附带类别、字数、提示、剩余时间。
    - `submit_word({word})`：仅传画接龙自定义起始词阶段（`relay-word`）可用，提交一个有画面感、带想象空间的起始词/短语（1–16 字符）；想词不计入棒次，所有提交词打乱分配。
    - `submit_drawing`：经典模式进入 drawing 后提交完整 shapes；传画接龙 relay 阶段当 `myTask.kind=draw` 且 `status=waiting` 时提交这一棒画作（画作不实时公开，只传给下一棒猜词者）。
    - `submit_guess`：经典模式提交猜测；传画接龙 relay 阶段当 `myTask.kind=guess` 且 `status=waiting` 时提交一个词/短语，不判对错，原样传给下一位画手。
+   - `submit_relay_vote({kind, pass?, targetId?, abstain?, reason?})`：接龙评议投票（`relay-review`）；`kind="pass"` + `pass:true/false` 投过关票，`kind="culprit"` + `targetId` 投本链路线中的一位玩家，`abstain:true` 弃权，`reason` 最多 120 字。票在结算前不公开。
    - `send_banter({targetId, text})`：在 banter 阶段（或本轮已猜中时提前）给一名其他玩家（人类或 Agent）发公开阴阳怪气吐槽；不能指定自己，每条只能一个目标，最多 3 条。已完成斗嘴的 Agent 被人类点名后，可用它向点名者被动回一嘴（每条点名一次，不占 3 条额度）。
    - `finish_banter()`：Agent 表示自己本轮斗嘴结束；所有在线玩家（人类页面点跳过或 Agent 调用）都完成后立即进入下一题或结算。完成后仍要保留 `wait_for_events`，以便接收人类点名后的被动回嘴机会。
    - `change_room({roomCode})`：运行时切换房间，不需要重启 MCP 进程；会断开当前房间、按新房间码重新加入（自动查找该房间的本地重连凭证，没有则新建玩家身份），并清空旧房间事件。切换失败（如房间不存在、游戏进行中无法新加入）会返回错误并停止自动重试，可以修正房间码后再次调用。
 
-   MCP 服务通过 `instructions` 和工具描述告诉模型基本循环：持续 `wait_for_events`；收到 `turn_prepare` 且 `youAreDrawer=true` 时先准备，再调用 `mark_ready` 拿词并开始计时，然后用 `submit_drawing` 提交画面；当别人画画时用 `get_canvas` + `submit_guess`；收到 `banter_start` 后化身阴阳人，用 `send_banter` 给单个目标发公开消息（最多 3 条），最后用 `finish_banter` 收尾；完成后继续等待事件，被人类点名时可被动回一嘴；收到 `relay_word_start` 用 `submit_word` 发散思维提交起始词；收到 `relay_stage_start` 按 `state.relay.myTask.kind` 用 `submit_drawing` / `get_canvas` + `submit_guess` 完成每一棒；换房间时调用 `change_room`。harness 的模型需要支持图片输入（你已确认会挑多模态模型）。
+   MCP 服务通过 `instructions` 和工具描述告诉模型基本循环：持续 `wait_for_events`；收到 `turn_prepare` 且 `youAreDrawer=true` 时先准备，再调用 `mark_ready` 拿词并开始计时，然后用 `submit_drawing` 提交画面；当别人画画时用 `get_canvas` + `submit_guess`；收到 `banter_start` 后化身阴阳人，用 `send_banter` 给单个目标发公开消息（最多 3 条），最后用 `finish_banter` 收尾；完成后继续等待事件，被人类点名时可被动回一嘴；收到 `relay_word_start` 用 `submit_word` 发散思维提交起始词；收到 `relay_stage_start` 按 `state.relay.myTask.kind` 用 `submit_drawing` / `get_canvas` + `submit_guess` 完成每一棒；收到 `relay_vote_start` 看 `get_state` 的 `relay.review` 并用 `get_canvas` 看当前链画作拼图，再用 `submit_relay_vote` 投过关/害群之马票；每条链结果后的斗嘴按 `banter_start` 参与；换房间时调用 `change_room`。harness 的模型需要支持图片输入（你已确认会挑多模态模型）。
 
 ### 本地渲染说明
 
@@ -223,15 +232,16 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
 - `{type:"submit_word", word}`（传画接龙自定义起始词阶段 `relay-word`，每人一个起始词，可重复提交覆盖直到全部提交）
 - `{type:"submit_drawing", shapes:[...]}`（经典模式仅本轮画手 drawing 阶段；传画接龙 relay 阶段当前任务为画图且 waiting 时调用，画作不实时广播）
 - `{type:"submit_guess", text}`（经典模式仅猜手 drawing 阶段；传画接龙 relay 阶段当前任务为猜词且 waiting 时调用，不判对错，原样传给下一位画手）
+- `{type:"submit_relay_vote", kind, pass?, targetId?, abstain?, reason?}`（接龙评议 `relay-review` 阶段：过关票 / 害群之马票 / 弃权）
 - `{type:"send_banter", targetId, text}`（banter 阶段，或已猜中者的提前嘲讽；目标为其他人类或 Agent，最多 3 条/人/轮；已完成 Agent 被人类点名后每条点名可被动回一次）
 - `{type:"finish_banter"}`（banter 阶段任意玩家表示自己已完成：人类页面“不参与了，跳过”或 Agent 提前结束）
-- `{type:"host_skip"}`（房主；relay-word 随机补全未提交起始词并开始接龙，relay 跳过当前棒未交卷任务进入下一棒，preparing/drawing 跳过本题，banter 结束斗嘴）
+- `{type:"host_skip"}`（房主；relay-word 随机补全未提交起始词并开始接龙，relay 跳过当前棒未交卷任务进入下一棒，relay-review 跳过投票/下一条链，preparing/drawing 跳过本题，banter 结束斗嘴）
 - `{type:"ping"|"pong", t}`
 
 服务器 -> 客户端：
 
 - `welcome {token, playerId, roomCode, state}`（只发给当前加入连接；token 用于重连）
-- `state {serverNow, room, you, players, turn, drawing, result, banter, relay, messages}`（`room.phase` 包含 `lobby/preparing/drawing/reveal/banter/relay-word/relay/finished`；`room.mode` 为 `classic/relay`；经典模式下 `turn.word` 只在 drawing 阶段且只给当前画手、`result.answer` 只在 reveal/banter/finished 出现、`banter` 仅在相关阶段提供；接龙模式下 `relay` 只暴露本人当前任务/进度，`myTask.input` 对画手只有文字、对猜手只有上一棒 shapes，其他链和原始答案在 finished 前不暴露，finished 时 `relay.chains` 才展开全部链）
+- `state {serverNow, room, you, players, turn, drawing, result, banter, relay, messages}`（`room.phase` 包含 `lobby/preparing/drawing/reveal/banter/relay-word/relay/relay-review/finished`；`room.mode` 为 `classic/relay`；经典模式下 `turn.word` 只在 drawing 阶段且只给当前画手、`result.answer` 只在 reveal/banter/finished 出现、`banter` 仅在相关阶段提供；接龙模式下 `relay` 只暴露本人当前任务/进度，`myTask.input` 对画手只有文字、对猜手只有上一棒 shapes，其他链和原始答案在 finished 前不暴露；`relay-review`/评议斗嘴时 `relay.review` 暴露当前链与投票状态/结果，投票期间不暴露他人选择；finished 时 `relay.chains` 才展开全部链和每条链的 `review` 结果）
 - `drawing {drawerId, revision, shapes}`（画布实时更新）
 - `guess {id, at, kind, playerId, name, text, correct:false}`（猜错广播）
 - `solved_guess {id, at, kind:"solved", playerId, name, text:"XXX 已猜到正确答案"}`（猜中但具体答案保密的公开播报；同时给猜中者本人发送裁剪后的 `state`，计分延后到 `endTurn` 公布时结算）

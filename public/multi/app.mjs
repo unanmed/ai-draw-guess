@@ -34,6 +34,8 @@ const els = {
   finishedPanel: $('finishedPanel'),
   finishedTitle: $('finishedTitle'),
   finalRanking: $('finalRanking'),
+  relayReviewPanel: $('relayReviewPanel'),
+  relayReviewContent: $('relayReviewContent'),
   lobbyPanel: $('lobbyPanel'),
   lobbyTitle: $('lobbyTitle'),
   lobbyHint: $('lobbyHint'),
@@ -508,8 +510,39 @@ function renderBanner() {
     html = `<strong>传画接龙 · 想起始词</strong><span class="meta">每位玩家提交一个起始词（不计入棒次）· 已提交 ${wordPhase?.submittedCount ?? 0}/${wordPhase?.total ?? state.players.length}</span>`;
   } else if (phase === 'relay') {
     const relay = state.relay || {};
-    const kindText = relay.kind === 'draw' ? '全员画图' : '全员猜词';
-    html = `<strong>传画接龙 · 第 ${(relay.stage ?? 0) + 1}/${relay.totalStages} 棒</strong><span class="meta">${kindText} · 已交卷 ${relay.doneCount ?? 0}/${relay.totalTasks ?? state.players.length}</span>`;
+    const task = relay.myTask;
+    const progress = `已交卷 ${relay.doneCount ?? 0}/${relay.totalTasks ?? state.players.length}`;
+    const stageHead = `传画接龙 · 第 ${(relay.stage ?? 0) + 1}/${relay.totalStages} 棒`;
+    if (!task) {
+      html = `<strong>${stageHead} · 本棒无任务</strong><span class="meta">${progress} · 等待下一棒</span>`;
+    } else if (task.kind === 'draw') {
+      if (task.status === 'waiting' && task.input?.text) {
+        html = `<strong>${stageHead} · 轮到你画</strong><span class="secret">${esc(task.input.text)}</span><span class="meta">${progress} · 点击画布下方“画好了，交卷”</span>`;
+      } else if (task.status === 'submitted') {
+        html = `<strong>${stageHead} · 你已交卷</strong><span class="meta">${progress} · 等待其他人</span>`;
+      } else if (task.status === 'skipped') {
+        html = `<strong>${stageHead} · 这一棒留空</strong><span class="meta">${progress} · 等待下一棒</span>`;
+      } else {
+        html = `<strong>${stageHead} · 全员画图</strong><span class="meta">${progress}</span>`;
+      }
+    } else if (task.kind === 'guess') {
+      const statusText = task.status === 'waiting' ? '轮到你猜词' : task.status === 'submitted' ? '你已交卷' : '这一棒留空';
+      html = `<strong>${stageHead} · ${statusText}</strong><span class="meta">${progress} · ${task.status === 'waiting' ? '看画猜一个词/短语，传给下一位画手' : '等待其他人'}</span>`;
+    } else {
+      html = `<strong>${stageHead}</strong><span class="meta">${progress}</span>`;
+    }
+  } else if (phase === 'relay-review') {
+    const review = state.relay?.review;
+    if (review) {
+      const stageText = review.stage === 'pass-vote'
+        ? '过关投票'
+        : review.stage === 'culprit-vote'
+          ? '害群之马投票'
+          : '评议结果';
+      html = `<strong>传画接龙评议 · 第 ${review.chainIndex + 1}/${review.totalChains} 条链</strong><span class="meta">${stageText} · 原题：${esc(review.chain.answer)}</span>`;
+    } else {
+      html = '<strong>传画接龙评议</strong>';
+    }
   } else if (phase === 'preparing') {
     const turn = state.turn;
     const isDrawer = turn.drawerId === state.you.id;
@@ -532,11 +565,19 @@ function renderBanner() {
       html = `<strong>${esc(turn.drawerName)} 正在作画</strong><span class="meta">${esc(turn.category)} · ${turn.length} 字</span><span class="pattern">${chars.join(' ')}</span><span id="timerText" class="timer"></span>`;
     }
   } else if (phase === 'banter') {
-    const result = state.result;
     const maxMessages = state.banter?.maxMessages ?? 3;
-    const correctCount = result?.correctGuesses?.length || 0;
-    const who = correctCount ? ` · ${correctCount} 人猜中` : '';
-    html = `<strong>斗嘴模式</strong><span class="meta">答案：${esc(result?.answer)}${who} · 每位玩家最多 ${maxMessages} 条公开消息</span><span id="timerText" class="timer"></span>`;
+    if (state.relay?.review) {
+      const review = state.relay.review;
+      const culpritText = review.culprits?.winners?.length
+        ? ` · 最大害群之马：${review.culprits.winners.map(player => esc(player.name)).join('、')}`
+        : '';
+      html = `<strong>斗嘴模式 · 第 ${review.chainIndex + 1}/${review.totalChains} 条链</strong><span class="meta">${esc(reviewVerdictText(review))}${culpritText} · 每位玩家最多 ${maxMessages} 条公开消息</span><span id="timerText" class="timer"></span>`;
+    } else {
+      const result = state.result;
+      const correctCount = result?.correctGuesses?.length || 0;
+      const who = correctCount ? ` · ${correctCount} 人猜中` : '';
+      html = `<strong>斗嘴模式</strong><span class="meta">答案：${esc(result?.answer)}${who} · 每位玩家最多 ${maxMessages} 条公开消息</span><span id="timerText" class="timer"></span>`;
+    }
   } else if (phase === 'reveal') {
     const result = state.result;
     const correctGuesses = result?.correctGuesses || [];
@@ -687,6 +728,126 @@ function renderSettingsUI() {
   }
 }
 
+function reviewVerdictText(review) {
+  if (!review) return '';
+  if (review.verdict?.automatic) return '首尾词完全一致，免投票通过';
+  if (review.verdict?.passed === true) {
+    return `投票通过（${review.verdict.yes} 通过 / ${review.verdict.no} 不通过 / ${review.verdict.abstained} 弃权）`;
+  }
+  if (review.verdict?.passed === false) {
+    return `投票未通过（${review.verdict.yes} 通过 / ${review.verdict.no} 不通过 / ${review.verdict.abstained} 弃权）`;
+  }
+  if (review.verdict) return '无有效票，无法判定';
+  return review.stage === 'pass-vote' ? '过关投票中' : '害群之马投票中';
+}
+
+function reviewVoteListMarkup(votes, kind) {
+  if (!Array.isArray(votes) || !votes.length) return '';
+  return `<ul class="relay-verdict-list">${votes.map(vote => {
+    const choice = vote.status === 'submitted'
+      ? kind === 'pass' ? (vote.pass ? '通过' : '不通过') : `投给 ${esc(vote.targetName || '')}`
+      : '弃权';
+    return `<li>${esc(vote.playerName)}：${choice}${vote.reason ? ` · ${esc(vote.reason)}` : ''}</li>`;
+  }).join('')}</ul>`;
+}
+
+function reviewSummaryMarkup(review) {
+  if (!review) return '';
+  const passed = review.verdict?.passed;
+  const cls = review.verdict?.automatic || passed === true ? '' : passed === false || passed === null ? 'failed' : 'pending';
+  let html = `<div class="relay-verdict ${cls}">${esc(reviewVerdictText(review))}</div>`;
+  if (review.culprits?.winners?.length) {
+    html += `<div class="relay-vote-note">最大害群之马：${review.culprits.winners.map(player => esc(player.name)).join('、')}（${review.culprits.highest} 票）</div>`;
+  } else if (review.culprits) {
+    html += '<div class="relay-vote-note">害群之马投票：没有有效票</div>';
+  }
+  if (review.passVotes?.length) {
+    html += `<details><summary class="muted small">查看过关投票</summary>${reviewVoteListMarkup(review.passVotes, 'pass')}</details>`;
+  }
+  if (review.culpritVotes?.length) {
+    html += `<details><summary class="muted small">查看害群之马投票</summary>${reviewVoteListMarkup(review.culpritVotes, 'culprit')}</details>`;
+  }
+  return html;
+}
+
+function renderRelayReviewPanel() {
+  const phase = state.room.phase;
+  const review = state.relay?.review;
+  const active = (phase === 'relay-review' || phase === 'banter') && Boolean(review);
+  els.relayReviewPanel.hidden = !active;
+  if (!active) {
+    els.relayReviewContent.innerHTML = '';
+    return;
+  }
+  const chain = review.chain;
+  const route = chain.route.map(player => esc(player.name)).join(' → ');
+  const steps = chain.steps.map((step, stepIndex) => {
+    if (!step) return `<li class="relay-step"><div class="relay-step-head">第 ${stepIndex + 1} 棒：未完成</div></li>`;
+    const head = `<div class="relay-step-head"><span>第 ${step.position + 1} 棒 · ${step.kind === 'draw' ? '画图' : '猜词'} · ${esc(step.playerName)}</span></div>`;
+    if (step.skipped) return `<li class="relay-step relay-step-skipped">${head}<div class="muted">留空${step.skipReason ? `：${esc(step.skipReason)}` : ''}</div></li>`;
+    if (step.kind === 'guess') return `<li class="relay-step">${head}<div class="relay-step-text">${esc(step.text)}</div></li>`;
+    return `<li class="relay-step">${head}<canvas class="relay-step-canvas" width="280" height="182" data-review-step="${stepIndex}"></canvas></li>`;
+  }).join('');
+
+  let controls = '';
+  if ((review.stage === 'pass-vote' || review.stage === 'culprit-vote') && review.vote) {
+    const vote = review.vote;
+    const mine = vote.you;
+    if (mine && mine.status === 'waiting') {
+      if (review.stage === 'pass-vote') {
+        controls = `<div class="relay-vote-buttons">
+          <button type="button" data-relay-vote="pass" data-pass="true">通过 ✓</button>
+          <button type="button" data-relay-vote="pass" data-pass="false">不通过 ×</button>
+          <button type="button" class="secondary" data-relay-vote="abstain">弃权</button>
+        </div>`;
+      } else {
+        const targets = (vote.targets || chain.route).map(player =>
+          `<button type="button" data-relay-vote="culprit" data-target-id="${esc(player.id)}">${esc(player.name)}</button>`
+        ).join('');
+        controls = `<div class="relay-vote-buttons">${targets}<button type="button" class="secondary" data-relay-vote="abstain">弃权</button></div>`;
+      }
+    } else if (mine) {
+      const choice = mine.status === 'abstained'
+        ? '弃权'
+        : review.stage === 'pass-vote'
+          ? (mine.pass ? '通过' : '不通过')
+          : `投给 ${esc(mine.targetName || '')}`;
+      controls = `<div class="relay-vote-note">你已投票：${choice} · 已投 ${vote.doneCount}/${vote.total}，等待其他人或超时…</div>`;
+    } else {
+      controls = `<div class="relay-vote-note">已投 ${vote.doneCount}/${vote.total}…</div>`;
+    }
+    controls += `<div class="relay-vote-note">${review.stage === 'pass-vote'
+      ? '判断这条链最后是否保留了原词的核心意思。票在结算前不显示给其他人；全部投票、超时或房主跳过自动计票。'
+      : '投出造成最大偏离的一位选手（可以投自己）。票在结算前不显示给其他人；全部投票、超时或房主跳过自动计票。'}</div>`;
+  } else {
+    controls = `${reviewSummaryMarkup(review)}<div class="relay-vote-note">${phase === 'banter'
+      ? '斗嘴进行中，在下方消息区参与；结束后进入下一条链或结算。'
+      : '等待进入斗嘴或下一条链（房主可点顶部按钮提前继续）。'}</div>`;
+  }
+
+  const stageText = review.stage === 'pass-vote'
+    ? '过关投票'
+    : review.stage === 'culprit-vote'
+      ? '害群之马投票'
+      : review.stage === 'result'
+        ? '评议结果'
+        : '评议中';
+  els.relayReviewContent.innerHTML = `
+    <div class="relay-review-head">
+      <h2>第 ${review.chainIndex + 1}/${review.totalChains} 条链 · ${esc(chain.ownerName)} 的接龙</h2>
+      <span class="muted small">${stageText}</span>
+    </div>
+    <div class="relay-review-origin">原题：${esc(chain.answer)}</div>
+    <div class="relay-route">传递顺序：${route}</div>
+    <ol class="relay-steps">${steps}</ol>
+    <div class="relay-vote-controls">${controls}</div>`;
+  els.relayReviewContent.querySelectorAll('canvas[data-review-step]').forEach(canvas => {
+    const index = Number(canvas.dataset.reviewStep);
+    const step = chain.steps[index];
+    if (step?.shapes) paint(canvas, step.shapes);
+  });
+}
+
 function renderRelayResults() {
   const chains = state.relay?.chains || [];
   els.finalRanking.innerHTML = chains.map((chain, chainIndex) => `
@@ -696,6 +857,7 @@ function renderRelayResults() {
         <span class="relay-chain-meta">原题：${esc(chain.answer)} · ${chain.steps.filter(Boolean).length} 棒</span>
       </summary>
       <div class="relay-route">传递顺序：${chain.route.map(player => esc(player.name)).join(' → ')}</div>
+      ${chain.review ? reviewSummaryMarkup(chain.review) : ''}
       <ol class="relay-steps">
         ${chain.steps.map((step, stepIndex) => {
           if (!step) return `<li class="relay-step"><div class="relay-step-head">第 ${stepIndex + 1} 棒：未完成</div></li>`;
@@ -720,19 +882,23 @@ function renderLobbyAndFinished() {
   const isHost = state.you.isHost;
   const connectedCount = state.players.filter(player => player.connected).length;
   const relayFinished = phase === 'finished' && Boolean(state.relay?.chains);
+  const relayReviewActive = (phase === 'relay-review' || (phase === 'banter' && Boolean(state.relay?.review)));
   const showLobby = phase === 'lobby' || phase === 'finished';
   els.lobbyPanel.hidden = !showLobby;
   els.finishedPanel.hidden = phase !== 'finished';
-  els.canvasWrap.hidden = relayFinished;
-  els.hostControls.hidden = !(isHost && ['drawing', 'preparing', 'banter', 'relay-word', 'relay'].includes(phase));
+  els.canvasWrap.hidden = relayFinished || relayReviewActive;
+  els.hostControls.hidden = !(isHost && ['drawing', 'preparing', 'banter', 'relay-word', 'relay', 'relay-review'].includes(phase));
   els.readyControls.hidden = !(phase === 'preparing' && state.turn?.drawerId === state.you.id);
+  const reviewStage = state.relay?.review?.stage;
   els.skipButton.textContent = phase === 'banter'
     ? '结束斗嘴'
     : phase === 'relay-word'
       ? '随机补全并开始'
       : phase === 'relay'
         ? '跳过未交卷'
-        : '跳过本轮';
+        : phase === 'relay-review'
+          ? reviewStage === 'result' ? '下一条链' : '跳过投票'
+          : '跳过本轮';
 
   if (showLobby) {
     els.lobbyTitle.textContent = phase === 'finished' ? '准备下一局' : '房间大厅';
@@ -769,6 +935,7 @@ function renderLobbyAndFinished() {
       ).join('');
     }
   }
+  renderRelayReviewPanel();
 }
 
 function renderDrawTools() {
@@ -825,8 +992,63 @@ function renderCanvasOverlay() {
   }
 }
 
+function renderBanterControls(solved) {
+  const phase = state.room.phase;
+  els.wordForm.hidden = true;
+  els.guessForm.hidden = true;
+  els.banterForm.hidden = false;
+  const youId = state.you.id;
+  const previousTarget = els.banterTarget.value;
+  const targets = state.players.filter(player => player.id !== youId);
+  els.banterTarget.innerHTML = targets.map(player =>
+    `<option value="${esc(player.id)}">${esc(player.name)}${player.kind === 'agent' ? ' (Agent)' : ''}${player.isHost ? ' · 房主' : ''}</option>`
+  ).join('');
+  if (targets.some(player => player.id === previousTarget)) els.banterTarget.value = previousTarget;
+  else if (targets[0]) els.banterTarget.value = targets[0].id;
+  const sent = state.banter?.counts?.[youId] ?? 0;
+  const maxMessages = state.banter?.maxMessages ?? 3;
+  const done = (state.banter?.done || []).includes(youId);
+  const canSend = targets.length > 0 && !done && sent < maxMessages;
+  els.banterTarget.disabled = !canSend;
+  els.banterInput.disabled = !canSend;
+  els.banterButton.disabled = !canSend;
+  els.banterSkipRow.hidden = !(phase === 'banter' && !done);
+  if (phase === 'banter' && !done) els.banterSkipButton.disabled = false;
+  els.banterInput.placeholder = done
+    ? '你已结束本轮斗嘴'
+    : sent >= maxMessages
+      ? `你已发满 ${maxMessages} 条`
+      : solved
+        ? '提前阴阳怪气一下（公开，不要直接说答案）'
+        : '阴阳怪气一下（公开）';
+  els.guessHint.textContent = solved
+    ? `你已猜中（第 ${state.you.correctRank ?? '?'} 名，预计 +${state.you.correctPoints ?? 0} 分），答案本轮结束后公开；可提前嘲讽，已发 ${sent}/${maxMessages} 条。`
+    : done
+      ? `你已结束本轮斗嘴（已发 ${sent}/${maxMessages} 条），等待其他玩家完成或超时。`
+      : `斗嘴模式：所有消息公开，你已发 ${sent}/${maxMessages} 条。不想参与可点“不参与了，跳过”；房主可结束斗嘴。`;
+  els.guessInput.placeholder = solved ? '你已猜中，等待本轮结束…' : '斗嘴模式进行中…';
+}
+
 function renderGuessUI() {
   const phase = state.room.phase;
+
+  if (isRelayMode() && phase === 'relay-review') {
+    els.wordForm.hidden = true;
+    els.guessForm.hidden = true;
+    els.banterForm.hidden = true;
+    els.wordInput.disabled = true;
+    els.guessInput.disabled = true;
+    els.guessButton.disabled = true;
+    els.guessHint.textContent = state.relay?.review?.stage === 'result'
+      ? '评议结果已出，等待进入斗嘴或下一条链…'
+      : '查看上方评议面板，投票决定这条链的结果。';
+    return;
+  }
+
+  if (isRelayMode() && phase === 'banter' && state.relay?.review) {
+    renderBanterControls(false);
+    return;
+  }
 
   if (isRelayMode()) {
     els.banterForm.hidden = true;
@@ -864,10 +1086,11 @@ function renderGuessUI() {
       } else {
         els.guessInput.disabled = true;
         els.guessButton.disabled = true;
+        const word = task.input?.text;
         els.guessHint.textContent = !task
           ? '本棒没有你的任务，等待下一棒…'
           : task.status === 'waiting'
-            ? '在画布上作画，完成后点击画布下方的“画好了，交卷”。画作不会实时公开，会传给下一棒猜词者。'
+            ? `你的题目是「${word || ''}」。在画布上作画，完成后点击画布下方的“画好了，交卷”；画作不会实时公开，会传给下一棒猜词者。`
             : task.status === 'submitted'
               ? '你已交卷，等待其他人…'
               : `这一棒留空${task.skipReason ? `：${task.skipReason}` : ''}`;
@@ -897,36 +1120,7 @@ function renderGuessUI() {
   els.guessButton.disabled = !canGuess;
 
   if (showBanter) {
-    const youId = state.you.id;
-    const previousTarget = els.banterTarget.value;
-    const targets = state.players.filter(player => player.id !== youId);
-    els.banterTarget.innerHTML = targets.map(player =>
-      `<option value="${esc(player.id)}">${esc(player.name)}${player.kind === 'agent' ? ' (Agent)' : ''}${player.isHost ? ' · 房主' : ''}</option>`
-    ).join('');
-    if (targets.some(player => player.id === previousTarget)) els.banterTarget.value = previousTarget;
-    else if (targets[0]) els.banterTarget.value = targets[0].id;
-    const sent = state.banter?.counts?.[youId] ?? 0;
-    const maxMessages = state.banter?.maxMessages ?? 3;
-    const done = (state.banter?.done || []).includes(youId);
-    const canSend = targets.length > 0 && !done && sent < maxMessages;
-    els.banterTarget.disabled = !canSend;
-    els.banterInput.disabled = !canSend;
-    els.banterButton.disabled = !canSend;
-    els.banterSkipRow.hidden = !(phase === 'banter' && !done);
-    if (phase === 'banter' && !done) els.banterSkipButton.disabled = false;
-    els.banterInput.placeholder = done
-      ? '你已结束本轮斗嘴'
-      : sent >= maxMessages
-        ? `你已发满 ${maxMessages} 条`
-        : solved
-          ? '提前阴阳怪气一下（公开，不要直接说答案）'
-          : '阴阳怪气一下（公开）';
-    els.guessHint.textContent = solved
-      ? `你已猜中（第 ${state.you.correctRank ?? '?'} 名，预计 +${state.you.correctPoints ?? 0} 分），答案本轮结束后公开；可提前嘲讽，已发 ${sent}/${maxMessages} 条。`
-      : done
-        ? `你已结束本轮斗嘴（已发 ${sent}/${maxMessages} 条），等待其他玩家完成或超时。`
-        : `斗嘴模式：所有消息公开，你已发 ${sent}/${maxMessages} 条。不想参与可点“不参与了，跳过”；房主可结束斗嘴。`;
-    els.guessInput.placeholder = solved ? '你已猜中，等待本轮结束…' : '斗嘴模式进行中…';
+    renderBanterControls(solved);
     return;
   }
 
@@ -1069,6 +1263,8 @@ function resetRoomUi() {
   els.finalRanking.innerHTML = '';
   els.drawTools.hidden = true;
   els.relayDrawSubmitButton.hidden = true;
+  els.relayReviewPanel.hidden = true;
+  els.relayReviewContent.innerHTML = '';
   els.lobbyPanel.hidden = true;
   els.finishedPanel.hidden = true;
   els.readyControls.hidden = true;
@@ -1194,15 +1390,36 @@ function bindEvents() {
 
   els.skipButton.addEventListener('click', () => {
     const phase = state?.room.phase;
+    const reviewStage = state?.relay?.review?.stage;
     const message = phase === 'banter'
-      ? '结束斗嘴，进入下一题？'
+      ? '结束斗嘴，继续下一条链/下一题？'
       : phase === 'relay-word'
         ? '有玩家还没提交起始词，用题库随机词补全并开始接龙？'
         : phase === 'relay'
           ? '跳过未交卷的任务，直接进入下一棒？'
-          : '跳过本轮并公布答案？';
+          : phase === 'relay-review'
+            ? reviewStage === 'result'
+              ? '进入下一条链/结束接龙评议？'
+              : '跳过投票，未投票记为弃权并计票？'
+            : '跳过本轮并公布答案？';
     if (!confirm(message)) return;
     send({type: 'host_skip'});
+  });
+
+  els.relayReviewPanel.addEventListener('click', event => {
+    const button = event.target.closest('[data-relay-vote]');
+    if (!button || !state?.relay?.review?.vote) return;
+    const mode = button.dataset.relayVote;
+    if (mode === 'abstain') {
+      button.disabled = true;
+      send({type: 'submit_relay_vote', abstain: true});
+    } else if (mode === 'pass') {
+      button.disabled = true;
+      send({type: 'submit_relay_vote', kind: 'pass', pass: button.dataset.pass === 'true'});
+    } else if (mode === 'culprit') {
+      button.disabled = true;
+      send({type: 'submit_relay_vote', kind: 'culprit', targetId: button.dataset.targetId});
+    }
   });
 
   els.wordForm.addEventListener('submit', event => {

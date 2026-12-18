@@ -59,7 +59,12 @@ const INSTRUCTIONS = `你正在通过 MCP 工具参加一场多人你画我猜�
      * kind=draw 且 status=waiting：state.relay.myTask.input.text 是你收到的词语（起始词或上一位猜的词），用 submit_drawing 提交完整 shapes。接龙画不会实时公开，只传给下一棒猜词者。
      * kind=guess 且 status=waiting：调用 get_canvas 查看上一棒传来的画（不要寻找原题），用 submit_guess 提交一个词/短语；传画接龙不判对错，猜出的文字原样传给下一位画手。
      * status=submitted 表示已交卷；status=skipped 表示上一棒留空，本棒无需操作。
-   - 每棒所有玩家各交一次，全部交卷或跳过（或房主跳过未交卷）后自动进入下一棒；全部棒次完成后收到 relay_finish，可调用 get_state 查看所有接龙链结果。`;
+   - 每棒所有玩家各交一次，全部交卷或跳过（或房主跳过未交卷）后自动进入下一棒；全部棒次完成后进入逐条链评议。
+10. 接龙评议/投票（phase=relay-review；之后每条链可能进入 banter）：
+   - 事件 relay_vote_start：voteKind=pass 时是过关投票，先看 get_state 的 relay.review.chain（原题、路线、每棒猜词/画作摘要），并调用 get_canvas 看当前链全部画作的拼图（STEP 编号对应棒次）。判断末棒词语或末棒画面是否仍保留原词核心意思（奇数人数末棒是画，要直接看画面，不要替它编猜词）。调用 submit_relay_vote({kind:"pass", pass:true 或 false, reason?})；不想投可用 abstain:true。票在结算前不公开。
+   - voteKind=culprit：说明过关投票未通过（通过票多于不通过票才算通过/平票不过）。从 relay.review.vote.targets 里选一位造成最大偏离的选手（可以投自己，不能只因为最后答案不对就怪最后一位，也不要冤枉接手错误内容的人），调用 submit_relay_vote({kind:"culprit", targetId:"目标id", reason?})。
+   - 首尾词完全一致时自动通过，跳过投票并直接发布 relay_result（可能紧接 banter_start）。
+   - 事件 relay_result 会给出 verdict/culprits；之后如果进入 banter，按斗嘴规则参与，结束后自动进入下一条链或 relay_finish。结束后用 get_state 查看全部链和 review 结果。`;
 
 const server = new McpServer(
   {name: 'ai-draw-guess-mcp', version: '0.1.0'},
@@ -100,7 +105,7 @@ server.registerTool('get_state', {
 
 server.registerTool('wait_for_events', {
   title: '等待游戏事件',
-  description: '等待新事件或最多 timeoutSeconds 秒。返回 events 数组、当前状态摘要和下一步提示。没有事件时 events 为空数组，继续调用即可。事件包括 joined、turn_prepare、turn_start、canvas_changed、guess、solved_guess、hint、solved、turn_end、banter_start、banter_message、banter_end、relay_word_start、relay_stage_start、relay_finish、game_end、disconnected。建议循环调用以持续参与游戏。',
+  description: '等待新事件或最多 timeoutSeconds 秒。返回 events 数组、当前状态摘要和下一步提示。没有事件时 events 为空数组，继续调用即可。事件包括 joined、turn_prepare、turn_start、canvas_changed、guess、solved_guess、hint、solved、turn_end、banter_start、banter_message、banter_end、relay_word_start、relay_stage_start、relay_vote_start、relay_result、relay_finish、game_end、disconnected。建议循环调用以持续参与游戏。',
   inputSchema: {
     timeoutSeconds: z.number().int().min(1).max(20).optional().describe('最多等待多少秒，默认 15，最大 20')
   }
@@ -116,7 +121,7 @@ server.registerTool('wait_for_events', {
 
 server.registerTool('get_canvas', {
   title: '查看当前画布',
-  description: '返回当前画布的 PNG 图片（MCP image 内容），以及当前回合元信息（类别、字数、提示、剩余时间）。用于猜词时看图。',
+  description: '返回当前画布图片（MCP image PNG 内容）。经典 drawing 阶段返回当前画布；传画接龙 relay 阶段猜词任务返回上一棒传来的画；接龙评议/斗嘴阶段返回当前评议链的全部画作拼图（STEP 编号对应棒次）。附文字元信息（类别/prompt提示/阶段/任务/张数）。',
   inputSchema: {}
 }, async () => {
   try {
@@ -258,6 +263,38 @@ server.registerTool('submit_guess', {
             message: ack.message
           }
         : {message: '没有猜中，可以等待画布更新后继续猜。'})
+    });
+  } catch (error) {
+    return errorResult(error.message);
+  }
+});
+
+server.registerTool('submit_relay_vote', {
+  title: '提交接龙评议投票',
+  description: '仅在传画接龙评议阶段（phase=relay-review）可用。先 get_state 查看 review，再用 get_canvas 看当前链全部画作拼图。voteKind=pass：过关投票，kind="pass" 且 pass=true（通过）或 false（不通过）；理由可选 reason。voteKind=culprit：害群之马投票，kind="culprit" 且 targetId 必须是当前链路线中的一位选手 id，可以投自己。abstain=true 表示弃权。票在结算前不公开；全员投完/超时/房主跳过自动计票。',
+  inputSchema: {
+    kind: z.enum(['pass', 'culprit']).describe('投票类型，与 state.relay.review.vote.kind 一致'),
+    pass: z.boolean().optional().describe('kind=pass 时：true 通过 / false 不通过'),
+    targetId: z.string().min(1).optional().describe('kind=culprit 时：当前链路线中的一位玩家 id'),
+    abstain: z.boolean().optional().describe('true 表示弃权'),
+    reason: z.string().max(120).optional().describe('可选理由，最多 120 字')
+  }
+}, async ({kind, pass, targetId, abstain, reason}) => {
+  try {
+    await bridge.waitJoined(8000);
+    const payload = {type: 'submit_relay_vote', kind};
+    if (typeof pass === 'boolean') payload.pass = pass;
+    if (targetId) payload.targetId = targetId;
+    if (abstain) payload.abstain = true;
+    if (reason) payload.reason = reason;
+    const ack = await bridge.request(payload, 10000);
+    return textResult({
+      ok: true,
+      relay: true,
+      review: true,
+      kind: ack.kind,
+      status: ack.status,
+      message: '投票已记录。结算前不会显示其他人的票；继续 wait_for_events 等待本条链结果、斗嘴或下一条链。'
     });
   } catch (error) {
     return errorResult(error.message);
