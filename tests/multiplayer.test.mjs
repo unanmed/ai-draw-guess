@@ -24,6 +24,14 @@ function makeRoom(options = {}) {
   };
 }
 
+function skipReveal(room, hostId) {
+  assert.equal(room.phase, 'relay-reveal');
+  const result = room.hostSkip(hostId);
+  assert.equal(result.reason, 'relay_reveal_skipped');
+  assert.equal(room.phase, 'relay-review');
+  return result;
+}
+
 test('房间：设置校验与房主权限', () => {
   assert.deepEqual(validateSettings({}, DEFAULT_SETTINGS), DEFAULT_SETTINGS);
   assert.deepEqual(validateSettings({category: '成语', level: 'challenge', rounds: 3, turnSeconds: 120}), {
@@ -305,8 +313,17 @@ test('房间：传画接龙随机起始词，N 棒全员循环，画猜交替，
     room.submitDrawing(player.id, shapesByPlayer.get(player.id));
   }
   await delay(25);
-  // 3 人接龙以画作收尾，不能自动通过，进入第 1 条链的过关投票评议
-  assert.equal(room.phase, 'relay-review');
+  // 3 人接龙以画作收尾，先逐棒揭晓当前链，再进入第 1 条链过关投票
+  assert.equal(room.phase, 'relay-reveal');
+  const revealState = room.snapshotFor(host.id);
+  assert.equal(revealState.relay.reveal.chainIndex, 0);
+  assert.equal(revealState.relay.reveal.stepIndex, 0);
+  assert.equal(revealState.relay.reveal.revealedCount, 1);
+  assert.equal(revealState.relay.reveal.totalSteps, 3);
+  assert.equal(revealState.relay.reveal.chain.steps.length, 1);
+  assert.equal(revealState.relay.reveal.chain.steps[0].kind, 'draw');
+  assert.equal(revealState.relay.reveal.chain.steps[1], undefined);
+  skipReveal(room, host.id);
   const reviewState = room.snapshotFor(host.id);
   assert.equal(reviewState.relay.review.chainIndex, 0);
   assert.equal(reviewState.relay.review.totalChains, 3);
@@ -393,10 +410,14 @@ test('房间：传画接龙房主随机补全起始词、跳过未交卷与空�
   assert.equal(fillRoom.relay.stage, 2);
   assert.ok([...fillRoom.relay.tasks.values()].every(task => task.status === 'skipped'));
   await delay(25);
-  // 三棒全是留空画作：进入逐条链的评议；房主对每条链跳过投票（全部弃权→无法判定）
-  assert.equal(fillRoom.phase, 'relay-review');
-  assert.equal(fillRoom.snapshotFor(host.id).relay.review.chainIndex, 0);
+  // 三棒全是留空画作：逐条链先揭晓，再评议；房主对每条链跳过展示和投票（全部弃权→无法判定）
+  await delay(15);
+  assert.equal(fillRoom.phase, 'relay-reveal');
+  assert.equal(fillRoom.snapshotFor(host.id).relay.reveal.chainIndex, 0);
   for (let chainIndex = 0; chainIndex < 3; chainIndex += 1) {
+    assert.equal(fillRoom.phase, 'relay-reveal');
+    assert.equal(fillRoom.relay.reveal.chainIndex, chainIndex);
+    skipReveal(fillRoom, host.id);
     assert.equal(fillRoom.phase, 'relay-review');
     assert.equal(fillRoom.relay.review.chainIndex, chainIndex);
     assert.equal(fillRoom.relay.review.stage, 'pass-vote');
@@ -406,7 +427,8 @@ test('房间：传画接龙房主随机补全起始词、跳过未交卷与空�
     assert.equal(fillRoom.relay.review.verdict.passed, null);
     if (chainIndex < 2) {
       await delay(20);
-      assert.equal(fillRoom.phase, 'relay-review');
+      assert.equal(fillRoom.phase, 'relay-reveal');
+      assert.equal(fillRoom.relay.reveal.chainIndex, chainIndex + 1);
     }
   }
   await delay(20);
@@ -436,7 +458,9 @@ test('房间：接龙评议首尾完全一致自动通过（不投票），无 A
     room.submitGuess(player.id, chain.answer);
   }
   await delay(15);
-  assert.equal(room.phase, 'relay-review');
+  assert.equal(room.phase, 'relay-reveal');
+  assert.equal(room.relay.reveal.chainIndex, 0);
+  skipReveal(room, host.id);
   const state = room.snapshotFor(host.id);
   assert.equal(state.relay.review.chainIndex, 0);
   assert.equal(state.relay.review.stage, 'result');
@@ -444,8 +468,11 @@ test('房间：接龙评议首尾完全一致自动通过（不投票），无 A
   assert.equal(state.relay.review.verdict.automatic, true);
   assert.equal(state.relay.review.verdict.passed, true);
   assert.equal(state.relay.review.vote, null);
-  await delay(50);
-  // 自动通过后已自动推进到下一条链
+  await delay(55);
+  // 自动通过并在结果停留后，自动推进到下一条链揭晓
+  assert.equal(room.phase, 'relay-reveal');
+  assert.equal(room.relay.reveal.chainIndex, 1);
+  skipReveal(room, host.id);
   const second = room.snapshotFor(host.id);
   assert.equal(second.relay.review.chainIndex, 1);
   assert.equal(second.relay.review.automatic, true);
@@ -475,7 +502,9 @@ test('房间：接龙评议过关投票、害群之马投票、弃权与票数�
     }
     await delay(20);
   }
-  assert.equal(room.phase, 'relay-review');
+  assert.equal(room.phase, 'relay-reveal');
+  assert.equal(room.relay.reveal.chainIndex, 0);
+  skipReveal(room, host.id);
   assert.equal(room.relay.review.chainIndex, 0);
   assert.equal(room.relay.review.stage, 'pass-vote');
 
@@ -505,7 +534,10 @@ test('房间：接龙评议过关投票、害群之马投票、弃权与票数�
   assert.equal(hostState.relay.review.passVotes.find(v => v.playerId === p2.id).reason, '完全歪了');
 
   await delay(20);
-  // 第 2 条链：1 通过 / 2 不通过 → 未通过，进入害群之马投票
+  // 第 2 条链先揭晓，再进入过关投票：1 通过 / 2 不通过 → 未通过，进入害群之马投票
+  assert.equal(room.phase, 'relay-reveal');
+  assert.equal(room.relay.reveal.chainIndex, 1);
+  skipReveal(room, host.id);
   assert.equal(room.relay.review.chainIndex, 1);
   assert.equal(room.relay.review.stage, 'pass-vote');
   room.submitRelayVote(host.id, {kind: 'pass', pass: false});
@@ -529,7 +561,10 @@ test('房间：接龙评议过关投票、害群之马投票、弃权与票数�
   assert.equal(culpritResult.relay.review.culpritVotes.find(v => v.playerId === host.id).reason, '第一棒就歪了');
 
   await delay(20);
-  // 第 3 条链：全员弃权 → 无有效票，无法判定
+  // 第 3 条链先揭晓，再进入过关投票：全员弃权 → 无有效票，无法判定
+  assert.equal(room.phase, 'relay-reveal');
+  assert.equal(room.relay.reveal.chainIndex, 2);
+  skipReveal(room, host.id);
   assert.equal(room.relay.review.chainIndex, 2);
   assert.equal(room.relay.review.stage, 'pass-vote');
   for (const player of players) room.submitRelayVote(player.id, {abstain: true});
@@ -548,6 +583,72 @@ test('房间：接龙评议过关投票、害群之马投票、弃权与票数�
   room.destroy();
 });
 
+test('房间：接龙逐棒揭晓——只暴露已揭晓前缀，支持暂停/继续/下一步/自动推进', async () => {
+  const room = new Room('REVEAL1', {relayAdvanceDelayMs: 5, relayRevealMs: 25, relayReviewDelayMs: 1000});
+  const host = room.join({name: '甲', kind: 'human'}).player;
+  const p2 = room.join({name: '乙', kind: 'human'}).player;
+  const p3 = room.join({name: '丙', kind: 'human'}).player;
+  const players = [host, p2, p3];
+  room.updateSettings(host.id, {mode: 'relay', relaySource: 'random', category: '成语', level: 'easy'});
+  room.start(host.id);
+  const shapes = [{type: 'rect', x: 30, y: 30, w: 80, h: 60, color: '#202633', fill: '#ffd54a', width: 5}];
+  const stageGuesses = [];
+  for (let stage = 0; stage < 3; stage++) {
+    for (const player of players) {
+      const task = room.relay.tasks.get(player.id);
+      if (task.kind === 'draw') {
+        room.submitDrawing(player.id, shapes);
+      } else {
+        const text = `阶段${stage}秘密猜词${player.id.slice(0, 4)}`;
+        stageGuesses.push(text);
+        room.submitGuess(player.id, text);
+      }
+    }
+    if (stage < 2) await delay(18);
+  }
+  await delay(18);
+  assert.equal(room.phase, 'relay-reveal');
+  const revealStart = room.snapshotFor(host.id).relay.reveal;
+  assert.equal(revealStart.chainIndex, 0);
+  assert.equal(revealStart.stepIndex, 0);
+  assert.equal(revealStart.revealedCount, 1);
+  assert.equal(revealStart.totalSteps, 3);
+  assert.equal(revealStart.chain.steps.length, 1);
+  assert.equal(revealStart.chain.steps[0].kind, 'draw');
+  assert.equal(revealStart.chain.steps[0].shapes.length, 1);
+  const futureGuess = room.relay.chains[0].steps[1].text;
+  assert.equal(JSON.stringify(room.snapshotFor(host.id)).includes(futureGuess), false);
+
+  assert.throws(() => room.revealNext(p2.id), /房主/);
+  assert.throws(() => room.toggleRevealPause(p2.id), /房主/);
+  const paused = room.toggleRevealPause(host.id);
+  assert.equal(paused.paused, true);
+  assert.equal(room.snapshotFor(host.id).room.deadline, null);
+  const before = room.snapshotFor(host.id).relay.reveal.stepIndex;
+  await delay(40);
+  assert.equal(room.snapshotFor(host.id).relay.reveal.stepIndex, before);
+
+  const next = room.revealNext(host.id);
+  assert.equal(next.reveal.stepIndex, 1);
+  assert.equal(next.reveal.paused, true);
+  const second = room.snapshotFor(host.id).relay.reveal;
+  assert.equal(second.revealedCount, 2);
+  assert.equal(second.chain.steps.length, 2);
+  assert.equal(second.chain.steps[1].kind, 'guess');
+  assert.equal(second.chain.steps[1].text, futureGuess);
+
+  const resumed = room.toggleRevealPause(host.id);
+  assert.equal(resumed.paused, false);
+  assert.ok(room.snapshotFor(host.id).room.deadline > Date.now() - 1000);
+  await delay(30);
+  assert.equal(room.snapshotFor(host.id).relay.reveal.stepIndex, 2);
+  await delay(35);
+  assert.equal(room.phase, 'relay-review');
+  assert.equal(room.relay.review.chainIndex, 0);
+  assert.equal(room.relay.review.stage, 'pass-vote');
+  room.destroy();
+});
+
 test('房间：接龙评议结果出来后进入斗嘴，结束后自动下一条链；Agent 可提交接龙投票', async () => {
   const room = new Room('REVIEW2', {relayAdvanceDelayMs: 5, banterTimeoutMs: 1000, relayReviewDelayMs: 5});
   const host = room.join({name: '甲', kind: 'human'}).player;
@@ -562,7 +663,9 @@ test('房间：接龙评议结果出来后进入斗嘴，结束后自动下一�
   room.submitGuess(host.id, '完全不对的词一');
   room.submitGuess(agent.id, '完全不对的词二');
   await delay(20);
-  assert.equal(room.phase, 'relay-review');
+  assert.equal(room.phase, 'relay-reveal');
+  assert.equal(room.relay.reveal.chainIndex, 0);
+  skipReveal(room, host.id);
   assert.equal(room.relay.review.stage, 'pass-vote');
   room.submitRelayVote(host.id, {kind: 'pass', pass: true});
   room.submitRelayVote(agent.id, {kind: 'pass', pass: true});
@@ -573,10 +676,13 @@ test('房间：接龙评议结果出来后进入斗嘴，结束后自动下一�
   const banterSnapshot = room.snapshotFor(host.id);
   assert.equal(banterSnapshot.relay.review.verdict.passed, true);
   assert.ok(banterSnapshot.banter);
-  // 所有在线玩家完成斗嘴后才进入下一条链的评议
+  // 所有在线玩家完成斗嘴后才进入下一条链的揭晓，再进入评议
   room.finishBanter(agent.id);
   assert.equal(room.phase, 'banter');
   room.finishBanter(host.id);
+  assert.equal(room.phase, 'relay-reveal');
+  assert.equal(room.relay.reveal.chainIndex, 1);
+  skipReveal(room, host.id);
   assert.equal(room.phase, 'relay-review');
   assert.equal(room.relay.review.chainIndex, 1);
   assert.equal(room.relay.review.stage, 'pass-vote');

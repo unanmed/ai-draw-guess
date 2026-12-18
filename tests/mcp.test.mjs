@@ -296,6 +296,37 @@ test('MCP 桥接：传画接龙自定义起始词、画图、看图猜词与最�
   host.send({type: 'submit_guess', reqId: 6, text: '另一个接力词'});
   const hostGuessAck = await host.waitFor('ack', msg => msg.reqId === 6);
   assert.equal(hostGuessAck.relay, true);
+  await host.waitFor('state', state => state.room.phase === 'relay-reveal' && state.relay.reveal.chainIndex === 0);
+
+  // 第 1 条链先逐棒揭晓：只暴露当前步，房间主控可暂停/下一步/跳过展示
+  const revealEvents = await waitBridgeEvent(bridge, event => event.type === 'relay_reveal_start');
+  const revealStart = revealEvents.find(event => event.type === 'relay_reveal_start');
+  assert.equal(revealStart.chainNumber, 1);
+  assert.equal(revealStart.totalChains, 2);
+  assert.equal(revealStart.totalSteps, 2);
+  const revealSummary = summarizeState(bridge.state);
+  assert.equal(revealSummary.relay.reveal.stepIndex, 0);
+  assert.equal(revealSummary.relay.reveal.revealedCount, 1);
+  assert.equal(revealSummary.relay.reveal.chain.steps.length, 1);
+  const revealSheet = bridge.getCanvas();
+  assert.equal(revealSheet.meta.relayReveal, true);
+  assert.equal(revealSheet.meta.revealedCount, 1);
+  assert.equal(pngBuffer(revealSheet.base64).toString('hex', 0, 8), '89504e470d0a1a0a');
+  host.send({type: 'host_reveal_pause', reqId: 20});
+  await host.waitFor('ack', msg => msg.reqId === 20);
+  await host.waitFor('state', state => state.room.phase === 'relay-reveal' && state.relay.reveal.paused === true);
+  host.send({type: 'host_reveal_next', reqId: 21});
+  await host.waitFor('ack', msg => msg.reqId === 21);
+  const revealStepTwo = await host.waitFor('state', state =>
+    state.room.phase === 'relay-reveal' && state.relay.reveal.stepIndex === 1 && state.relay.reveal.paused === true
+  );
+  assert.equal(revealStepTwo.relay.reveal.revealedCount, 2);
+  assert.equal(revealStepTwo.relay.reveal.chain.steps.length, 2);
+  host.send({type: 'host_reveal_pause', reqId: 22});
+  await host.waitFor('ack', msg => msg.reqId === 22);
+  host.send({type: 'host_skip', reqId: 23});
+  const revealSkipAck = await host.waitFor('ack', msg => msg.reqId === 23);
+  assert.equal(revealSkipAck.result.reason, 'relay_reveal_skipped');
   await host.waitFor('state', state => state.room.phase === 'relay-review' && state.relay.review.stage === 'pass-vote');
 
   // 第 1 条链：末棒猜词与原词不同 → 全员过关投票 → 通过 → 斗嘴 → 下一条链
@@ -332,8 +363,12 @@ test('MCP 桥接：传画接龙自定义起始词、画图、看图猜词与最�
   await bridge.request({type: 'finish_banter'});
   host.send({type: 'finish_banter', reqId: 8});
   await host.waitFor('ack', msg => msg.reqId === 8);
+  await host.waitFor('state', state => state.room.phase === 'relay-reveal' && state.relay.reveal.chainIndex === 1);
+  await waitBridgeEvent(bridge, event => event.type === 'relay_reveal_start' && event.chainNumber === 2);
+  host.send({type: 'host_skip', reqId: 24});
+  await host.waitFor('ack', msg => msg.reqId === 24);
 
-  // 第 2 条链同样投票通过并斗嘴
+  // 第 2 条链同样逐棒揭晓（房主跳过展示）、投票通过并斗嘴
   const voteTwoEvents = await waitBridgeEvent(bridge, event =>
     event.type === 'relay_vote_start' && event.chainNumber === 2);
   const voteTwo = voteTwoEvents.find(event => event.type === 'relay_vote_start' && event.chainNumber === 2);

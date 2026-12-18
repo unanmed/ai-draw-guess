@@ -531,6 +531,13 @@ function renderBanner() {
     } else {
       html = `<strong>${stageHead}</strong><span class="meta">${progress}</span>`;
     }
+  } else if (phase === 'relay-reveal') {
+    const reveal = state.relay?.reveal;
+    if (reveal) {
+      html = `<strong>传画接龙揭晓 · 第 ${reveal.chainIndex + 1}/${reveal.totalChains} 条链</strong><span class="meta">第 ${reveal.stepIndex + 1}/${reveal.totalSteps} 步 · ${reveal.paused ? '已暂停' : '自动播放中'}</span><span id="timerText" class="timer"></span>`;
+    } else {
+      html = '<strong>传画接龙揭晓</strong>';
+    }
   } else if (phase === 'relay-review') {
     const review = state.relay?.review;
     if (review) {
@@ -770,13 +777,72 @@ function reviewSummaryMarkup(review) {
   return html;
 }
 
+function renderRelayRevealContent(reveal) {
+  const chain = reveal.chain;
+  const stepNumber = reveal.stepIndex + 1;
+  const current = chain.steps[chain.steps.length - 1] || null;
+  let main = '<div class="muted">等待揭晓…</div>';
+  if (current) {
+    if (current.skipped) {
+      main = `<div class="relay-reveal-skipped">第 ${current.position + 1} 棒 · ${current.kind === 'draw' ? '画图' : '猜词'} · ${esc(current.playerName)}<br>这一棒留空${current.skipReason ? `：${esc(current.skipReason)}` : ''}</div>`;
+    } else if (current.kind === 'guess') {
+      const prev = chain.steps.find(step => step && step.position === current.position - 1);
+      const drawing = prev && prev.kind === 'draw' && !prev.skipped
+        ? `<canvas class="relay-reveal-canvas" width="600" height="390" data-reveal-step="${prev.position}"></canvas>`
+        : '';
+      main = `${drawing}<div class="relay-reveal-answer"><small>第 ${current.position + 1} 棒 · ${esc(current.playerName)} 猜的是</small><strong>${esc(current.text)}</strong></div>`;
+    } else {
+      const prev = chain.steps.find(step => step && step.position === current.position - 1);
+      const inputText = current.position === 0
+        ? chain.answer
+        : prev && prev.kind === 'guess' && !prev.skipped
+          ? prev.text
+          : '（上一棒留空）';
+      main = `<div class="relay-reveal-caption">第 ${current.position + 1} 棒 · ${esc(current.playerName)} 画的：<strong>${esc(inputText)}</strong></div><canvas class="relay-reveal-canvas" width="600" height="390" data-reveal-step="${current.position}"></canvas>`;
+    }
+  }
+  const progress = chain.route.map((player, index) =>
+    `<span class="reveal-dot ${index < reveal.stepIndex ? 'done' : index === reveal.stepIndex ? 'current' : ''}">${index + 1} · ${index % 2 ? '猜' : '画'} · ${esc(player.name)}</span>`
+  ).join('');
+  const hostControls = state.you.isHost
+    ? `<span class="relay-vote-buttons">
+         <button type="button" class="small secondary" data-reveal-action="pause">${reveal.paused ? '继续 ▶' : '暂停 Ⅱ'}</button>
+         <button type="button" class="small" data-reveal-action="next">下一步 →</button>
+         <button type="button" class="small secondary" data-reveal-action="skip">跳过本条展示</button>
+       </span>`
+    : '<span class="muted small">等待房主控制或自动揭晓…</span>';
+  els.relayReviewContent.innerHTML = `
+    <div class="relay-review-head">
+      <h2>第 ${reveal.chainIndex + 1}/${reveal.totalChains} 条链揭晓 · ${esc(chain.ownerName)} 的接龙</h2>
+      <span class="muted small">${chain.route.map(player => esc(player.name)).join(' → ')}</span>
+    </div>
+    <div class="relay-reveal-progress">${progress}</div>
+    <div class="relay-reveal-stage">${main}</div>
+    <div class="relay-reveal-controls">
+      <span class="muted small">第 ${stepNumber}/${reveal.totalSteps} 步 · ${reveal.paused ? '已暂停' : '自动揭晓中'}</span>
+      ${hostControls}
+    </div>
+    <div class="relay-reveal-countdown muted small" id="revealCountdown"></div>`;
+  els.relayReviewContent.querySelectorAll('canvas[data-reveal-step]').forEach(canvas => {
+    const step = chain.steps.find(item => item && item.position === Number(canvas.dataset.revealStep));
+    if (step?.shapes) paint(canvas, step.shapes);
+  });
+  updateTimer();
+}
+
 function renderRelayReviewPanel() {
   const phase = state.room.phase;
+  const reveal = state.relay?.reveal;
   const review = state.relay?.review;
-  const active = (phase === 'relay-review' || phase === 'banter') && Boolean(review);
+  const revealActive = phase === 'relay-reveal' && Boolean(reveal);
+  const active = revealActive || ((phase === 'relay-review' || phase === 'banter') && Boolean(review));
   els.relayReviewPanel.hidden = !active;
   if (!active) {
     els.relayReviewContent.innerHTML = '';
+    return;
+  }
+  if (revealActive) {
+    renderRelayRevealContent(reveal);
     return;
   }
   const chain = review.chain;
@@ -882,12 +948,12 @@ function renderLobbyAndFinished() {
   const isHost = state.you.isHost;
   const connectedCount = state.players.filter(player => player.connected).length;
   const relayFinished = phase === 'finished' && Boolean(state.relay?.chains);
-  const relayReviewActive = (phase === 'relay-review' || (phase === 'banter' && Boolean(state.relay?.review)));
+  const relayReviewActive = phase === 'relay-reveal' || phase === 'relay-review' || (phase === 'banter' && Boolean(state.relay?.review));
   const showLobby = phase === 'lobby' || phase === 'finished';
   els.lobbyPanel.hidden = !showLobby;
   els.finishedPanel.hidden = phase !== 'finished';
   els.canvasWrap.hidden = relayFinished || relayReviewActive;
-  els.hostControls.hidden = !(isHost && ['drawing', 'preparing', 'banter', 'relay-word', 'relay', 'relay-review'].includes(phase));
+  els.hostControls.hidden = !(isHost && ['drawing', 'preparing', 'banter', 'relay-word', 'relay', 'relay-reveal', 'relay-review'].includes(phase));
   els.readyControls.hidden = !(phase === 'preparing' && state.turn?.drawerId === state.you.id);
   const reviewStage = state.relay?.review?.stage;
   els.skipButton.textContent = phase === 'banter'
@@ -896,9 +962,11 @@ function renderLobbyAndFinished() {
       ? '随机补全并开始'
       : phase === 'relay'
         ? '跳过未交卷'
-        : phase === 'relay-review'
-          ? reviewStage === 'result' ? '下一条链' : '跳过投票'
-          : '跳过本轮';
+        : phase === 'relay-reveal'
+          ? '跳过展示'
+          : phase === 'relay-review'
+            ? reviewStage === 'result' ? '下一条链' : '跳过投票'
+            : '跳过本轮';
 
   if (showLobby) {
     els.lobbyTitle.textContent = phase === 'finished' ? '准备下一局' : '房间大厅';
@@ -1032,6 +1100,17 @@ function renderBanterControls(solved) {
 function renderGuessUI() {
   const phase = state.room.phase;
 
+  if (isRelayMode() && phase === 'relay-reveal') {
+    els.wordForm.hidden = true;
+    els.guessForm.hidden = true;
+    els.banterForm.hidden = true;
+    els.wordInput.disabled = true;
+    els.guessInput.disabled = true;
+    els.guessButton.disabled = true;
+    els.guessHint.textContent = '正在逐棒揭晓当前接龙链，展示阶段无需操作；房主可暂停、下一步或跳过展示。';
+    return;
+  }
+
   if (isRelayMode() && phase === 'relay-review') {
     els.wordForm.hidden = true;
     els.guessForm.hidden = true;
@@ -1150,14 +1229,17 @@ function renderCanvas() {
 
 function updateTimer() {
   const timer = $('timerText');
-  if (!timer) return;
+  const revealLabel = $('revealCountdown');
   const deadline = state?.room?.deadline;
-  if (deadline == null) {
-    timer.textContent = '';
-    return;
+  const remaining = deadline == null
+    ? null
+    : Math.max(0, Math.ceil((deadline - (Date.now() + clockOffset)) / 1000));
+  if (timer) timer.textContent = remaining == null ? '' : `⏱ ${remaining}s`;
+  if (revealLabel) {
+    revealLabel.textContent = remaining == null
+      ? (state?.room?.phase === 'relay-reveal' ? '已暂停，等待房主点“继续”或“下一步”' : '')
+      : `${remaining} 秒后自动揭晓下一步（房主可暂停或点下一步）`;
   }
-  const remaining = Math.max(0, Math.ceil((deadline - (Date.now() + clockOffset)) / 1000));
-  timer.textContent = `⏱ ${remaining}s`;
 }
 
 function canvasPoint(event) {
@@ -1397,16 +1479,31 @@ function bindEvents() {
         ? '有玩家还没提交起始词，用题库随机词补全并开始接龙？'
         : phase === 'relay'
           ? '跳过未交卷的任务，直接进入下一棒？'
-          : phase === 'relay-review'
-            ? reviewStage === 'result'
-              ? '进入下一条链/结束接龙评议？'
-              : '跳过投票，未投票记为弃权并计票？'
-            : '跳过本轮并公布答案？';
+          : phase === 'relay-reveal'
+            ? '跳过本条链剩余揭晓，直接进入评议投票？'
+            : phase === 'relay-review'
+              ? reviewStage === 'result'
+                ? '进入下一条链/结束接龙评议？'
+                : '跳过投票，未投票记为弃权并计票？'
+              : '跳过本轮并公布答案？';
     if (!confirm(message)) return;
     send({type: 'host_skip'});
   });
 
   els.relayReviewPanel.addEventListener('click', event => {
+    const revealButton = event.target.closest('[data-reveal-action]');
+    if (revealButton) {
+      if (!state?.you?.isHost || state.room.phase !== 'relay-reveal') return;
+      const action = revealButton.dataset.revealAction;
+      if (action === 'next') {
+        send({type: 'host_reveal_next'});
+      } else if (action === 'pause') {
+        send({type: 'host_reveal_pause'});
+      } else if (action === 'skip') {
+        if (confirm('跳过本条链剩余揭晓，直接进入评议投票？')) send({type: 'host_skip'});
+      }
+      return;
+    }
     const button = event.target.closest('[data-relay-vote]');
     if (!button || !state?.relay?.review?.vote) return;
     const mode = button.dataset.relayVote;

@@ -258,6 +258,60 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 #banterButton { padding: 8px 14px; }
 .word-form-note { color: var(--muted); font-size: 0.8rem; }
 
+/* Relay step-by-step reveal */
+.relay-reveal-progress { display: flex; flex-wrap: wrap; gap: 6px; }
+.reveal-dot {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #f1ece2;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+.reveal-dot.done { background: #e3f5ea; color: #155b3a; }
+.reveal-dot.current { background: var(--accent); color: #fff; font-weight: 800; }
+.relay-reveal-stage { display: grid; gap: 10px; justify-items: center; }
+.relay-reveal-canvas {
+  display: block;
+  width: min(100%, 560px);
+  height: auto;
+  aspect-ratio: 1000 / 650;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: var(--shadow);
+}
+.relay-reveal-caption { font-size: 1.05rem; font-weight: 700; text-align: center; }
+.relay-reveal-caption strong { color: var(--accent-dark); }
+.relay-reveal-answer {
+  width: min(100%, 560px);
+  background: #fff3cd;
+  border: 1px solid #f1d58a;
+  border-radius: 12px;
+  padding: 12px 18px;
+  text-align: center;
+}
+.relay-reveal-answer small { display: block; color: var(--muted); margin-bottom: 4px; }
+.relay-reveal-answer strong { font-size: 1.35rem; color: #7a4b00; word-break: break-word; }
+.relay-reveal-skipped {
+  width: min(100%, 560px);
+  padding: 36px 16px;
+  text-align: center;
+  color: var(--muted);
+  background: #faf6ed;
+  border-radius: 12px;
+  line-height: 1.8;
+}
+.relay-reveal-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.relay-reveal-countdown { text-align: center; font-variant-numeric: tabular-nums; min-height: 1.3em; }
+
 /* Relay review + results */
 .relay-review-panel { display: grid; gap: 12px; }
 .relay-review-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }

@@ -141,6 +141,7 @@ export class Room {
     banterMaxMessages = 3,
     relayAdvanceDelayMs = 1200,
     relayStageTimeoutMs = 0,
+    relayRevealMs = 3500,
     relayReviewDelayMs = 5000,
     relayVoteTimeoutMs = 90000,
     now = () => Date.now(),
@@ -154,6 +155,7 @@ export class Room {
     this.banterMaxMessages = banterMaxMessages;
     this.relayAdvanceDelayMs = relayAdvanceDelayMs;
     this.relayStageTimeoutMs = relayStageTimeoutMs;
+    this.relayRevealMs = relayRevealMs;
     this.relayReviewDelayMs = relayReviewDelayMs;
     this.relayVoteTimeoutMs = relayVoteTimeoutMs;
     this.now = now;
@@ -167,6 +169,7 @@ export class Room {
     this.relay = null;
     this.relayAdvanceTimer = null;
     this.relayStageTimer = null;
+    this.relayRevealTimer = null;
     this.relayReviewTimer = null;
     this.relayVoteTimer = null;
 
@@ -214,9 +217,10 @@ export class Room {
     clearTimeout(this.banterTimer);
     clearTimeout(this.relayAdvanceTimer);
     clearTimeout(this.relayStageTimer);
+    clearTimeout(this.relayRevealTimer);
     clearTimeout(this.relayReviewTimer);
     clearTimeout(this.relayVoteTimer);
-    this.turnTimer = this.hintTimer = this.nextTimer = this.prepareTimer = this.banterTimer = this.relayAdvanceTimer = this.relayStageTimer = this.relayReviewTimer = this.relayVoteTimer = null;
+    this.turnTimer = this.hintTimer = this.nextTimer = this.prepareTimer = this.banterTimer = this.relayAdvanceTimer = this.relayStageTimer = this.relayRevealTimer = this.relayReviewTimer = this.relayVoteTimer = null;
   }
 
   touch() {
@@ -449,7 +453,8 @@ export class Room {
           tasks: new Map(),
           stage: -1,
           reviews: [],
-          review: null
+          review: null,
+          reveal: null
         };
         this.phase = 'relay-word';
         this.addMessage('system', {text: '先想一个词：每位玩家提交一个起始词（不计入接龙棒次）'});
@@ -469,6 +474,7 @@ export class Room {
         tasks: new Map(),
         reviews: [],
         review: null,
+        reveal: null,
         chains: routes.map((route, index) => ({
           id: randomUUID(),
           ownerId: route[0],
@@ -629,19 +635,104 @@ export class Room {
     this.relayStageTimer = null;
     const nextStage = this.relay.stage + 1;
     if (nextStage >= this.relay.totalStages) {
-      this.beginRelayReview(0);
+      this.beginRelayReveal(0);
       return;
     }
     this.beginRelayStage(nextStage);
   }
 
   finishRelay() {
-    if (!this.relay || !['relay', 'relay-review', 'banter'].includes(this.phase)) return;
+    if (!this.relay || !['relay', 'relay-reveal', 'relay-review', 'banter'].includes(this.phase)) return;
     this.clearTimers();
     this.phase = 'finished';
     this.relay.review = null;
+    this.relay.reveal = null;
     this.addMessage('system', {text: '接龙完成！已展开所有接龙链。'});
     this.changed();
+  }
+
+  beginRelayReveal(chainIndex) {
+    if (!this.relay || !this.relay.chains[chainIndex]) return;
+    this.clearTimers();
+    this.phase = 'relay-reveal';
+    this.relay.review = null;
+    const chain = this.relay.chains[chainIndex];
+    this.relay.reveal = {
+      chainIndex,
+      stepIndex: 0,
+      totalSteps: chain.route.length,
+      paused: false,
+      startedAt: this.now(),
+      stepStartedAt: this.now(),
+      nextAt: 0
+    };
+    const owner = this.relay.names?.[chain.ownerId] || this.players.get(chain.ownerId)?.name || '';
+    this.addMessage('system', {
+      text: `第 ${chainIndex + 1}/${this.relay.chains.length} 条链揭晓：${owner} 的接龙（共 ${this.relay.reveal.totalSteps} 棒）`
+    });
+    this.scheduleRevealNext();
+    this.changed();
+  }
+
+  scheduleRevealNext() {
+    clearTimeout(this.relayRevealTimer);
+    this.relayRevealTimer = null;
+    const reveal = this.relay?.reveal;
+    if (!reveal) return;
+    if (reveal.paused || !(this.relayRevealMs > 0)) {
+      reveal.nextAt = 0;
+      return;
+    }
+    reveal.nextAt = this.now() + this.relayRevealMs;
+    this.relayRevealTimer = setTimeout(() => {
+      this.relayRevealTimer = null;
+      if (this.phase === 'relay-reveal' && this.relay?.reveal) this.revealNextInternal();
+    }, this.relayRevealMs);
+    this.relayRevealTimer.unref?.();
+  }
+
+  revealNextInternal() {
+    const reveal = this.relay?.reveal;
+    if (!reveal || this.phase !== 'relay-reveal') return;
+    if (reveal.stepIndex + 1 >= reveal.totalSteps) {
+      const chainIndex = reveal.chainIndex;
+      this.relay.reveal = null;
+      clearTimeout(this.relayRevealTimer);
+      this.relayRevealTimer = null;
+      this.beginRelayReview(chainIndex);
+      return;
+    }
+    reveal.stepIndex += 1;
+    reveal.stepStartedAt = this.now();
+    this.scheduleRevealNext();
+    this.changed();
+  }
+
+  revealNext(actorId) {
+    this.requireHost(actorId);
+    if (this.phase !== 'relay-reveal' || !this.relay?.reveal) {
+      throw fail('BAD_PHASE', '当前不在接龙揭晓阶段。');
+    }
+    this.revealNextInternal();
+    return {reveal: this.relay.reveal ? {...this.relay.reveal} : null};
+  }
+
+  toggleRevealPause(actorId) {
+    this.requireHost(actorId);
+    const reveal = this.relay?.reveal;
+    if (this.phase !== 'relay-reveal' || !reveal) {
+      throw fail('BAD_PHASE', '当前不在接龙揭晓阶段。');
+    }
+    reveal.paused = !reveal.paused;
+    if (reveal.paused) {
+      clearTimeout(this.relayRevealTimer);
+      this.relayRevealTimer = null;
+      reveal.nextAt = 0;
+    } else {
+      this.scheduleRevealNext();
+    }
+    this.changed();
+    return {paused: reveal.paused, nextAt: reveal.nextAt || null};
   }
 
   resetRelayVotes() {
@@ -686,6 +777,9 @@ export class Room {
   beginRelayReview(chainIndex) {
     if (!this.relay || !this.relay.chains[chainIndex]) return;
     this.clearTimers();
+    clearTimeout(this.relayRevealTimer);
+    this.relayRevealTimer = null;
+    this.relay.reveal = null;
     const chain = this.relay.chains[chainIndex];
     const last = chain.steps[chain.steps.length - 1];
     const automatic = Boolean(last && last.kind === 'guess' && !last.skipped && last.text === chain.answer);
@@ -857,7 +951,7 @@ export class Room {
     this.relayReviewTimer = null;
     const nextIndex = this.relay.review.chainIndex + 1;
     if (nextIndex < this.relay.chains.length) {
-      this.beginRelayReview(nextIndex);
+      this.beginRelayReveal(nextIndex);
     } else {
       this.finishRelay();
     }
@@ -1394,6 +1488,14 @@ export class Room {
       this.skipCurrentRelayStage();
       return {reason: 'relay_stage_skipped'};
     }
+    if (this.phase === 'relay-reveal' && this.relay?.reveal) {
+      const chainIndex = this.relay.reveal.chainIndex;
+      this.relay.reveal = null;
+      clearTimeout(this.relayRevealTimer);
+      this.relayRevealTimer = null;
+      this.beginRelayReview(chainIndex);
+      return {reason: 'relay_reveal_skipped'};
+    }
     if (this.phase === 'relay-review' && this.relay?.review) {
       const review = this.relay.review;
       if (review.stage === 'pass-vote' || review.stage === 'culprit-vote') {
@@ -1519,6 +1621,25 @@ export class Room {
   relaySnapshotFor(playerId) {
     if (!this.relay) return null;
     const nameOf = id => this.relay.names?.[id] || this.players.get(id)?.name || '已离开';
+    if (this.phase === 'relay-reveal' && this.relay.reveal) {
+      const reveal = this.relay.reveal;
+      const chain = this.relay.chains[reveal.chainIndex];
+      const prefixChain = {...chain, steps: chain.steps.slice(0, reveal.stepIndex + 1)};
+      return {
+        source: this.relay.source,
+        totalStages: this.relay.totalStages,
+        reveal: {
+          chainIndex: reveal.chainIndex,
+          totalChains: this.relay.chains.length,
+          stepIndex: reveal.stepIndex,
+          revealedCount: reveal.stepIndex + 1,
+          totalSteps: reveal.totalSteps,
+          paused: reveal.paused,
+          nextAt: reveal.nextAt || null,
+          chain: this.publicRelayChain(prefixChain, reveal.chainIndex)
+        }
+      };
+    }
     if (this.relay.review && (this.phase === 'relay-review' || this.phase === 'banter')) {
       return {
         source: this.relay.source,
@@ -1587,9 +1708,11 @@ export class Room {
       ? this.turnEndsAt
       : this.phase === 'reveal'
         ? this.revealEndsAt
-        : this.phase === 'banter' && this.banterEndsAt > 0
-          ? this.banterEndsAt
-          : null;
+        : this.phase === 'relay-reveal' && this.relay?.reveal?.nextAt
+          ? this.relay.reveal.nextAt
+          : this.phase === 'banter' && this.banterEndsAt > 0
+            ? this.banterEndsAt
+            : null;
 
     return {
       serverNow: this.now(),

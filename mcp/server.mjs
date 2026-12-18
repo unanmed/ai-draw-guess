@@ -59,7 +59,7 @@ const INSTRUCTIONS = `你正在通过 MCP 工具参加一场多人你画我猜�
      * kind=draw 且 status=waiting：state.relay.myTask.input.text 是你收到的词语（起始词或上一位猜的词），用 submit_drawing 提交完整 shapes。接龙画不会实时公开，只传给下一棒猜词者。
      * kind=guess 且 status=waiting：调用 get_canvas 查看上一棒传来的画（不要寻找原题），用 submit_guess 提交一个词/短语；传画接龙不判对错，猜出的文字原样传给下一位画手。
      * status=submitted 表示已交卷；status=skipped 表示上一棒留空，本棒无需操作。
-   - 每棒所有玩家各交一次，全部交卷或跳过（或房主跳过未交卷）后自动进入下一棒；全部棒次完成后进入逐条链评议。
+   - 每棒所有玩家各交一次，全部交卷或跳过（或房主跳过未交卷）后自动进入下一棒；全部棒次完成后，每条链先进入逐棒揭晓（phase=relay-reveal，事件 relay_reveal_start），自动逐步揭晓（房主可暂停/下一步/跳过），这是展示阶段无需操作，继续 wait_for_events 等待揭晓完的投票/结果/斗嘴；揭晓完成后进入该链评议。
 10. 接龙评议/投票（phase=relay-review；之后每条链可能进入 banter）：
    - 事件 relay_vote_start：voteKind=pass 时是过关投票，先看 get_state 的 relay.review.chain（原题、路线、每棒猜词/画作摘要），并调用 get_canvas 看当前链全部画作的拼图（STEP 编号对应棒次）。判断末棒词语或末棒画面是否仍保留原词核心意思（奇数人数末棒是画，要直接看画面，不要替它编猜词）。调用 submit_relay_vote({kind:"pass", pass:true 或 false, reason?})；不想投可用 abstain:true。票在结算前不公开。
    - voteKind=culprit：说明过关投票未通过（通过票多于不通过票才算通过/平票不过）。从 relay.review.vote.targets 里选一位造成最大偏离的选手（可以投自己，不能只因为最后答案不对就怪最后一位，也不要冤枉接手错误内容的人），调用 submit_relay_vote({kind:"culprit", targetId:"目标id", reason?})。
@@ -105,7 +105,7 @@ server.registerTool('get_state', {
 
 server.registerTool('wait_for_events', {
   title: '等待游戏事件',
-  description: '等待新事件或最多 timeoutSeconds 秒。返回 events 数组、当前状态摘要和下一步提示。没有事件时 events 为空数组，继续调用即可。事件包括 joined、turn_prepare、turn_start、canvas_changed、guess、solved_guess、hint、solved、turn_end、banter_start、banter_message、banter_end、relay_word_start、relay_stage_start、relay_vote_start、relay_result、relay_finish、game_end、disconnected。建议循环调用以持续参与游戏。',
+  description: '等待新事件或最多 timeoutSeconds 秒。返回 events 数组、当前状态摘要和下一步提示。没有事件时 events 为空数组，继续调用即可。事件包括 joined、turn_prepare、turn_start、canvas_changed、guess、solved_guess、hint、solved、turn_end、banter_start、banter_message、banter_end、relay_word_start、relay_stage_start、relay_reveal_start、relay_vote_start、relay_result、relay_finish、game_end、disconnected。建议循环调用以持续参与游戏。',
   inputSchema: {
     timeoutSeconds: z.number().int().min(1).max(20).optional().describe('最多等待多少秒，默认 15，最大 20')
   }
@@ -121,7 +121,7 @@ server.registerTool('wait_for_events', {
 
 server.registerTool('get_canvas', {
   title: '查看当前画布',
-  description: '返回当前画布图片（MCP image PNG 内容）。经典 drawing 阶段返回当前画布；传画接龙 relay 阶段猜词任务返回上一棒传来的画；接龙评议/斗嘴阶段返回当前评议链的全部画作拼图（STEP 编号对应棒次）。附文字元信息（类别/prompt提示/阶段/任务/张数）。',
+  description: '返回当前画布图片（MCP image PNG 内容）。经典 drawing 阶段返回当前画布；传画接龙 relay 阶段猜词任务返回上一棒传来的画；接龙逐棒揭晓返回当前已揭晓画作拼图；接龙评议/斗嘴阶段返回当前评议链的全部画作拼图（STEP 编号对应棒次）。附文字元信息（类别/prompt提示/阶段/任务/张数）。',
   inputSchema: {}
 }, async () => {
   try {

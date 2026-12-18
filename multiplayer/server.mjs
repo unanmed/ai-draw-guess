@@ -64,6 +64,7 @@ export function createMultiplayerServer({
   banterTimeoutMs = Number(process.env.BANTER_TIMEOUT_MS ?? 90000),
   relayAdvanceDelayMs = Number(process.env.RELAY_ADVANCE_DELAY_MS ?? 1200),
   relayStageTimeoutMs = Number(process.env.RELAY_STAGE_TIMEOUT_MS ?? 0),
+  relayRevealMs = Number(process.env.RELAY_REVEAL_MS ?? 3500),
   relayReviewDelayMs = Number(process.env.RELAY_REVIEW_DELAY_MS ?? 5000),
   relayVoteTimeoutMs = Number(process.env.RELAY_VOTE_TIMEOUT_MS ?? 90000),
   heartbeatMs = Number(process.env.HEARTBEAT_MS ?? 20000),
@@ -318,6 +319,7 @@ export function createMultiplayerServer({
         banterTimeoutMs: Number.isFinite(banterTimeoutMs) ? banterTimeoutMs : 90000,
         relayAdvanceDelayMs: Number.isFinite(relayAdvanceDelayMs) ? relayAdvanceDelayMs : 1200,
         relayStageTimeoutMs: Number.isFinite(relayStageTimeoutMs) ? relayStageTimeoutMs : 0,
+        relayRevealMs: Number.isFinite(relayRevealMs) ? relayRevealMs : 3500,
         relayReviewDelayMs: Number.isFinite(relayReviewDelayMs) ? relayReviewDelayMs : 5000,
         relayVoteTimeoutMs: Number.isFinite(relayVoteTimeoutMs) ? relayVoteTimeoutMs : 90000,
         onChange: changedRoom => broadcastState(changedRoom)
@@ -463,6 +465,16 @@ export function createMultiplayerServer({
       case 'host_skip': {
         const result = room.hostSkip(playerId);
         send(ws, {type: 'ack', reqId, ok: true, result});
+        return;
+      }
+      case 'host_reveal_next': {
+        const result = room.revealNext(playerId);
+        send(ws, {type: 'ack', reqId, ok: true, reveal: result.reveal});
+        return;
+      }
+      case 'host_reveal_pause': {
+        const result = room.toggleRevealPause(playerId);
+        send(ws, {type: 'ack', reqId, ok: true, paused: result.paused, nextAt: result.nextAt});
         return;
       }
       default:

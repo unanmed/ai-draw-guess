@@ -43,9 +43,46 @@ function summarizeRelayReview(review) {
   };
 }
 
+function summarizeRelayChain(chain) {
+  if (!chain) return null;
+  return {
+    ownerName: chain.ownerName,
+    answer: chain.answer,
+    route: (chain.route || []).map(player => player.name),
+    steps: (chain.steps || []).filter(Boolean).map(step => ({
+      position: step.position,
+      playerName: step.playerName,
+      kind: step.kind,
+      skipped: step.skipped,
+      ...(step.skipReason ? {skipReason: step.skipReason} : {}),
+      ...(step.kind === 'guess'
+        ? {text: step.text}
+        : {drawing: true, shapeCount: step.shapes?.length || 0})
+    }))
+  };
+}
+
 function summarizeRelay(state) {
   const relay = state.relay;
   if (!relay) return null;
+  if (relay.reveal) {
+    const reveal = relay.reveal;
+    return {
+      source: relay.source,
+      totalStages: relay.totalStages,
+      reveal: {
+        chainIndex: reveal.chainIndex,
+        chainNumber: reveal.chainIndex + 1,
+        totalChains: reveal.totalChains,
+        stepIndex: reveal.stepIndex,
+        revealedCount: reveal.revealedCount,
+        totalSteps: reveal.totalSteps,
+        paused: reveal.paused,
+        nextAt: reveal.nextAt ?? null,
+        chain: summarizeRelayChain(reveal.chain)
+      }
+    };
+  }
   if (relay.review) {
     return {
       source: relay.source,
@@ -181,6 +218,11 @@ export function buildHint(state) {
     }
     return '现在是传画接龙的“起始词”阶段（不计入棒次）：每人想一个起始词。请调用 submit_word 发散思维出一个既有画面感、又带点意外和想象空间的词/短语：避免最常见的苹果/太阳/猫/房子，也避免纯抽象概念、英文/字母/数字/拼音/生僻梗或无法画出的词；优先具体的场景、组合、动作或带反转的事物（如“宇航员钓鱼”“会飞的鲸鱼”“雨夜便利店”“猫在弹钢琴”）。提交后等待其他玩家，全部提交后自动开始接龙。';
   }
+  if (phase === 'relay-reveal') {
+    const reveal = state.relay?.reveal;
+    if (!reveal) return '接龙揭晓阶段，继续 wait_for_events。';
+    return `第 ${reveal.chainIndex + 1}/${reveal.totalChains} 条链正在逐棒揭晓（第 ${reveal.stepIndex + 1}/${reveal.totalSteps} 步，${reveal.paused ? '已暂停' : '自动播放中'}）。这是展示阶段，不需要也不允许发言或投票；等待揭晓完自动进入 relay_vote_start/relay_result，或斗嘴 banter_start。可调用 get_state 查看已揭晓前缀，get_canvas 查看当前已揭晓画作拼图。`;
+  }
   if (phase === 'relay-review') {
     const review = state.relay?.review;
     if (!review) return '正在等待接龙评议结果，继续 wait_for_events。';
@@ -313,6 +355,7 @@ export class GameBridge {
     this.relayWordNotified = false;
     this.relayStageNotifiedKey = null;
     this.relayReviewNotifiedKey = null;
+    this.relayRevealNotifiedKey = null;
     this.finishedNotified = false;
     this.hintKey = null;
     this.canvasTimer = null;
@@ -638,6 +681,25 @@ export class GameBridge {
     if (phase !== 'banter' && this.banterNotifiedKey) {
       this.banterNotifiedKey = null;
       this.pushEvent({type: 'banter_end', message: '斗嘴阶段结束。'});
+    }
+    const reveal = next.relay?.reveal;
+    if (phase === 'relay-reveal' && reveal) {
+      const revealKey = `${next.room.code}:${reveal.chainIndex}`;
+      if (revealKey !== this.relayRevealNotifiedKey) {
+        this.relayRevealNotifiedKey = revealKey;
+        this.pushEvent({
+          type: 'relay_reveal_start',
+          chainIndex: reveal.chainIndex,
+          chainNumber: reveal.chainIndex + 1,
+          totalChains: reveal.totalChains,
+          totalSteps: reveal.totalSteps,
+          paused: reveal.paused,
+          chain: summarizeRelayChain(reveal.chain),
+          message: `第 ${reveal.chainIndex + 1}/${reveal.totalChains} 条链开始逐棒揭晓（共 ${reveal.totalSteps} 步）。展示阶段无需操作，继续 wait_for_events 等待揭晓完成后的投票/结果/斗嘴。`
+        });
+      }
+    } else if (phase !== 'relay-reveal') {
+      this.relayRevealNotifiedKey = null;
     }
     const review = next.relay?.review;
     if (!review) {
@@ -1029,6 +1091,27 @@ export class GameBridge {
       youAreDrawer: state.turn?.drawerId === state.you?.id,
       remainingSeconds: state.turn ? Math.max(0, Math.ceil((state.turn.endsAt - state.serverNow) / 1000)) : null
     };
+    if (state.relay?.reveal && state.room.phase === 'relay-reveal') {
+      const reveal = state.relay.reveal;
+      const dataUrl = renderRelayVoteSheet(reveal.chain);
+      const base64 = dataUrl.split(',')[1];
+      const drawings = (reveal.chain.steps || []).filter(step => step?.kind === 'draw' && !step.skipped);
+      return {
+        base64,
+        mimeType: 'image/png',
+        meta: {
+          roomPhase: 'relay-reveal',
+          relayReveal: true,
+          chainIndex: reveal.chainIndex,
+          chainNumber: reveal.chainIndex + 1,
+          totalChains: reveal.totalChains,
+          revealedCount: reveal.revealedCount,
+          totalSteps: reveal.totalSteps,
+          drawingCount: drawings.length,
+          message: '这是当前已揭晓部分的画作拼图；逐棒揭晓尚未结束，暂时不需要行动。'
+        }
+      };
+    }
     if (state.relay?.review && ['relay-review', 'banter'].includes(state.room.phase)) {
       const review = state.relay.review;
       const dataUrl = renderRelayVoteSheet(review.chain);
@@ -1118,6 +1201,7 @@ export class GameBridge {
     this.relayWordNotified = false;
     this.relayStageNotifiedKey = null;
     this.relayReviewNotifiedKey = null;
+    this.relayRevealNotifiedKey = null;
     this.finishedNotified = false;
     this.hintKey = null;
     this.joinReqId = null;

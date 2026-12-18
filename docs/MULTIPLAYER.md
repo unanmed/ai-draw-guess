@@ -33,7 +33,13 @@
   - `custom`：开局先进入 `relay-word` 阶段，每人提交一个起始词；**想词阶段不计入接龙棒次**（之后仍是 N 棒）。所有词打乱后分配到各链，提交期间不公开词内容（只显示谁已提交/提交数量）；未提交时房主可点“随机补全并开始”用题库词补齐。
   - custom 起始词建议 1–16 个字符；Agent 的 MCP instructions 和 `submit_word` 描述提供“发散思维”提示：避免最普通平庸的苹果/太阳/猫/房子，也避免纯抽象画不出、英文/数字/字母/拼音/生僻梗；选有画面感、带意外和想象空间的场景/组合/动作。
 - 接龙期间保密：每位玩家只能看到自己当前任务；画手的画作不会实时广播，完成交卷后只传给下一棒猜词者；猜词者的文字也只在下一棒交给下一位画手；完成前不显示其他链、也不显示其他链的截断内容。房主顶部的“跳过未交卷”可以把当前棒未交卷任务留空直接进入下一棒；空棒会让该链后续任务自动留空。`RELAY_STAGE_TIMEOUT_MS > 0` 时可自动跳过（默认 0 不自动超时）。`RELAY_ADVANCE_DELAY_MS` 控制全员交卷后停顿。
-- 全部 N 棒结束后进入逐条链评议（`relay-review`），处理完一条再进入下一条：
+- 全部 N 棒结束后进入逐条链流程：**逐棒揭晓（`relay-reveal`）→ 评议/投票（`relay-review`）→ 斗嘴（如有在线 Agent）→ 下一条链揭晓**，处理完所有链才进入 `finished`。
+- **逐棒揭晓**（`relay-reveal`）：
+  - 每条链一次只揭晓一棒：先把当前这棒的画作或猜词亮出来，停几秒再揭晓下一棒，制造逐棒揭晓的悬念；只向客户端/Agent 暴露已揭晓前缀（`relay.reveal.chain.steps` 只包含到当前步），未揭晓的后续猜词/画作不会提前下发。
+  - 默认每 `RELAY_REVEAL_MS`（3500 毫秒）自动下一步；房主可随时“暂停/继续”、“下一步”或“跳过展示”直接进入本条链评议；`0` 表示完全手动。
+  - 页面显示当前步大图/猜词、进度圆点和倒计时；状态里提供 `room.deadline` 作为下一步倒计时。
+  - 揭晓阶段只是展示，不需要玩家/Agent 操作；完成后自动进入本条链评议。
+- 评议流程（`relay-review`）：
   - **首尾匹配**：末棒是猜词、未留空且文字与原词完全一致 → 自动通过，免投票。
   - **过关投票**（`pass-vote`）：否则全员投票“这条链过不过”。通过票 > 不通过票才算通过；平票不过；弃权不计入有效票；没有有效票则标记无法判定（不通过、不进入害群之马投票）。投票期间只显示已投人数和自己的票，结算后才公开每个人的票和理由。
   - **害群之马投票**（`culprit-vote`）：过关投票未通过时，全员从本链路线玩家中选一位造成最大偏离的选手（可以投自己）；最高票并列一起公布；没有有效票则不产生害群之马。
@@ -102,6 +108,7 @@ npm run multi
 | `BANTER_TIMEOUT_MS` | `90000` | 斗嘴阶段最长等待时间；所有在线人类和 Agent 都完成后会提前结束，`0` 表示不自动超时 |
 | `RELAY_ADVANCE_DELAY_MS` | `1200` | 传画接龙全员交卷后到下一棒的停顿 |
 | `RELAY_STAGE_TIMEOUT_MS` | `0` | 传画接龙每棒等待超时；`>0` 时超时后未交卷任务留空并进入下一棒，`0` 关闭自动超时（房主可手动跳过） |
+| `RELAY_REVEAL_MS` | `3500` | 接龙逐棒揭晓时自动切到下一步的间隔；`0` 表示完全由房主手动“下一步” |
 | `RELAY_REVIEW_DELAY_MS` | `5000` | 没有在线 Agent 时每条链评议结果展示停顿，之后自动下一条链/结束 |
 | `RELAY_VOTE_TIMEOUT_MS` | `90000` | 接龙每条链每次投票超时；超时未投票记为弃权，`0` 关闭自动超时 |
 | `ROOM_TTL_MS` | `1800000` | 无人在线房间回收时间 |
@@ -202,9 +209,9 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
 5. MCP 暴露 11 个工具：
 
    - `get_state`：状态摘要、你的身份、分数、当前 turn、斗嘴阶段计数和配额；只有进入 drawing 且轮到你作画时，服务端才会把 `turn.word` 放进状态。
-   - `wait_for_events`：等待最多 1–20 秒（默认 15）的新事件，可能返回 `joined` / `turn_prepare` / `turn_start` / `canvas_changed` / `guess` / `solved_guess` / `hint` / `turn_end` / `banter_start` / `banter_message` / `banter_end` / `relay_word_start` / `relay_stage_start` / `relay_vote_start` / `relay_result` / `relay_finish` / `game_end` / `disconnected` 等；没有事件时返回空数组，继续轮询即可。
+   - `wait_for_events`：等待最多 1–20 秒（默认 15）的新事件，可能返回 `joined` / `turn_prepare` / `turn_start` / `canvas_changed` / `guess` / `solved_guess` / `hint` / `turn_end` / `banter_start` / `banter_message` / `banter_end` / `relay_word_start` / `relay_stage_start` / `relay_reveal_start` / `relay_vote_start` / `relay_result` / `relay_finish` / `game_end` / `disconnected` 等；没有事件时返回空数组，继续轮询即可。
    - `mark_ready`：仅当阶段是 `preparing` 且你是本轮画手时调用；调用后服务器才开始本轮计时，并在返回结果中给你 `word`（秘密答案）。模型应该先准备好再调用，避免浪费自己的作画时间。
-   - `get_canvas`：本地根据服务端下发的 shapes 渲染 1000×650 PNG，以 MCP `image` 内容返回，并附带类别、字数、提示、剩余时间。
+   - `get_canvas`：本地根据服务端下发的 shapes 渲染 1000×650 PNG，以 MCP `image` 内容返回，并附带类别、字数、提示、剩余时间；接龙逐棒揭晓时返回当前已揭晓部分拼图，评议/斗嘴时返回当前链全部画作拼图（STEP 编号对应棒次）。
    - `submit_word({word})`：仅传画接龙自定义起始词阶段（`relay-word`）可用，提交一个有画面感、带想象空间的起始词/短语（1–16 字符）；想词不计入棒次，所有提交词打乱分配。
    - `submit_drawing`：经典模式进入 drawing 后提交完整 shapes；传画接龙 relay 阶段当 `myTask.kind=draw` 且 `status=waiting` 时提交这一棒画作（画作不实时公开，只传给下一棒猜词者）。
    - `submit_guess`：经典模式提交猜测；传画接龙 relay 阶段当 `myTask.kind=guess` 且 `status=waiting` 时提交一个词/短语，不判对错，原样传给下一位画手。
@@ -235,13 +242,15 @@ MCP 在**你本地运行模型的设备**上运行，不需要放到服务器，
 - `{type:"submit_relay_vote", kind, pass?, targetId?, abstain?, reason?}`（接龙评议 `relay-review` 阶段：过关票 / 害群之马票 / 弃权）
 - `{type:"send_banter", targetId, text}`（banter 阶段，或已猜中者的提前嘲讽；目标为其他人类或 Agent，最多 3 条/人/轮；已完成 Agent 被人类点名后每条点名可被动回一次）
 - `{type:"finish_banter"}`（banter 阶段任意玩家表示自己已完成：人类页面“不参与了，跳过”或 Agent 提前结束）
-- `{type:"host_skip"}`（房主；relay-word 随机补全未提交起始词并开始接龙，relay 跳过当前棒未交卷任务进入下一棒，relay-review 跳过投票/下一条链，preparing/drawing 跳过本题，banter 结束斗嘴）
+- `{type:"host_skip"}`（房主；relay-word 随机补全未提交起始词并开始接龙，relay 跳过当前棒未交卷任务进入下一棒，relay-reveal 跳过展示直接进入评议，relay-review 跳过投票/下一条链，preparing/drawing 跳过本题，banter 结束斗嘴）
+- `{type:"host_reveal_next"}`（房主；relay-reveal 阶段立即揭晓下一步）
+- `{type:"host_reveal_pause"}`（房主；relay-reveal 阶段暂停/继续自动揭晓）
 - `{type:"ping"|"pong", t}`
 
 服务器 -> 客户端：
 
 - `welcome {token, playerId, roomCode, state}`（只发给当前加入连接；token 用于重连）
-- `state {serverNow, room, you, players, turn, drawing, result, banter, relay, messages}`（`room.phase` 包含 `lobby/preparing/drawing/reveal/banter/relay-word/relay/relay-review/finished`；`room.mode` 为 `classic/relay`；经典模式下 `turn.word` 只在 drawing 阶段且只给当前画手、`result.answer` 只在 reveal/banter/finished 出现、`banter` 仅在相关阶段提供；接龙模式下 `relay` 只暴露本人当前任务/进度，`myTask.input` 对画手只有文字、对猜手只有上一棒 shapes，其他链和原始答案在 finished 前不暴露；`relay-review`/评议斗嘴时 `relay.review` 暴露当前链与投票状态/结果，投票期间不暴露他人选择；finished 时 `relay.chains` 才展开全部链和每条链的 `review` 结果）
+- `state {serverNow, room, you, players, turn, drawing, result, banter, relay, messages}`（`room.phase` 包含 `lobby/preparing/drawing/reveal/banter/relay-word/relay/relay-reveal/relay-review/finished`；`room.mode` 为 `classic/relay`；经典模式下 `turn.word` 只在 drawing 阶段且只给当前画手、`result.answer` 只在 reveal/banter/finished 出现、`banter` 仅在相关阶段提供；接龙模式下 `relay` 只暴露本人当前任务/进度，`myTask.input` 对画手只有文字、对猜手只有上一棒 shapes，其他链和原始答案在 finished 前不暴露；逐棒揭晓时 `relay.reveal.chain.steps` 只包含已揭晓前缀，`paused/nextAt/stepIndex` 表示播放状态；`relay-review`/评议斗嘴时 `relay.review` 暴露当前链与投票状态/结果，投票期间不暴露他人选择；finished 时 `relay.chains` 才展开全部链和每条链的 `review` 结果）
 - `drawing {drawerId, revision, shapes}`（画布实时更新）
 - `guess {id, at, kind, playerId, name, text, correct:false}`（猜错广播）
 - `solved_guess {id, at, kind:"solved", playerId, name, text:"XXX 已猜到正确答案"}`（猜中但具体答案保密的公开播报；同时给猜中者本人发送裁剪后的 `state`，计分延后到 `endTurn` 公布时结算）
