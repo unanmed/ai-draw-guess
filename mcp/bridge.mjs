@@ -79,7 +79,10 @@ export function buildHint(state) {
     if (isDrawer) {
       return `轮到你作画。调用 get_state 查看 turn.word（秘密答案），然后调用 submit_drawing 提交完整 shapes 数组（画布 1000×650）。提交后继续 wait_for_events 等待本轮结束。`;
     }
-    return `别人正在作画。调用 get_canvas 查看当前画面，再调用 submit_guess 猜词；如果画面还很空，可以调用 wait_for_events 等画布更新。`;
+    if (state.you?.solved) {
+      return `你已经猜中本轮（第 ${state.you.correctRank ?? '?'} 名，预计 +${state.you.correctPoints ?? 0} 分），答案会在本轮结束后公开。不要直接说出答案；你可以调用 send_banter 提前给其他玩家发公开嘲讽（与斗嘴阶段共享每轮最多 3 条额度），或继续 wait_for_events 等其他玩家/本轮结束。`;
+    }
+    return `别人正在作画。调用 get_canvas 查看当前画面，再调用 submit_guess 猜词；如果画面还很空，可以调用 wait_for_events 等画布更新。猜中不会立刻公开答案，可以继续观察或提前斗嘴。`;
   }
   if (phase === 'banter') {
     const youId = state.you?.id;
@@ -313,6 +316,9 @@ export class GameBridge {
       case 'banter':
         this.handleBanter(msg);
         return;
+      case 'solved_guess':
+        this.handleSolvedGuess(msg);
+        return;
       case 'ack': {
         const pending = this.pending.get(msg.reqId);
         if (pending) {
@@ -421,6 +427,17 @@ export class GameBridge {
     this.pushEvent({type: 'banter_message', ...message});
   }
 
+  handleSolvedGuess(msg) {
+    if (!this.state) return;
+    const {type, ...message} = msg;
+    if (!Array.isArray(this.state.messages)) this.state.messages = [];
+    if (!this.state.messages.some(item => item.id === message.id)) {
+      this.state.messages.push(message);
+      if (this.state.messages.length > 100) this.state.messages.shift();
+    }
+    this.pushEvent({type: 'solved_guess', ...message});
+  }
+
   updateState(rawState, {source = 'state', reconnected = false} = {}) {
     if (!rawState) return;
     const next = {...rawState};
@@ -448,6 +465,14 @@ export class GameBridge {
 
     const phase = next.room.phase;
     if (phase !== 'drawing') this.clearCanvasTimer();
+    if (next.you?.solved && !prev?.you?.solved) {
+      this.pushEvent({
+        type: 'solved',
+        rank: next.you.correctRank,
+        points: next.you.correctPoints,
+        message: `你已猜中本轮（第 ${next.you.correctRank} 名，预计 +${next.you.correctPoints} 分）。答案本轮结束后公开；可提前用 send_banter 嘲讽，或继续等待。`
+      });
+    }
     if (phase !== 'banter' && this.banterNotifiedKey) {
       this.banterNotifiedKey = null;
       this.pushEvent({type: 'banter_end', message: '斗嘴阶段结束。'});

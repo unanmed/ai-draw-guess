@@ -242,6 +242,81 @@ test('房间：准备阶段超时会跳过本题，房主也可在准备阶段�
   skipRoom.destroy();
 });
 
+test('房间：多人依次猜中保密、100% 起等差递减与时间权重、猜中提前斗嘴', async () => {
+  const clock = {value: 1000};
+  const room = new Room('SCORE1', {revealDelayMs: 10, banterTimeoutMs: 1000, now: () => clock.value});
+  const host = room.join({name: '甲', kind: 'human'}).player;
+  const human2 = room.join({name: '乙', kind: 'human'}).player;
+  const agent = room.join({name: 'Agent', kind: 'agent'}).player;
+  room.start(host.id);
+  room.markReady(room.drawerId);
+  const answer = room.word.answer;
+  const guessers = [host, human2, agent].filter(player => player.id !== room.drawerId);
+  const [first, second] = guessers;
+  const drawer = room.players.get(room.drawerId);
+
+  const firstGuess = room.submitGuess(first.id, answer);
+  assert.equal(firstGuess.correct, true);
+  assert.equal(firstGuess.rank, 1);
+  assert.equal(firstGuess.points, 100);
+  assert.equal(firstGuess.ended, false);
+  assert.equal(room.phase, 'drawing');
+  assert.equal(room.players.get(first.id).score, 0);
+  assert.equal(room.result, null);
+  // 猜中的具体内容/分数仍保密，但会公开播报“XXX 已猜到正确答案”
+  assert.equal(room.messages.some(message => message.kind === 'guess' && message.correct), false);
+  const announcement = room.messages.find(message => message.kind === 'solved');
+  assert.ok(announcement);
+  assert.equal(announcement.text, `${first.name} 已猜到正确答案`);
+  assert.equal(announcement.text.includes(answer), false);
+  const otherSnapshot = room.snapshotFor(second.id);
+  assert.equal(otherSnapshot.turn.word, undefined);
+  assert.equal(otherSnapshot.result, null);
+  assert.equal(otherSnapshot.you.solved, false);
+  assert.equal(otherSnapshot.messages.some(message => message.kind === 'solved' && message.text === `${first.name} 已猜到正确答案`), true);
+  assert.equal(otherSnapshot.messages.some(message => message.kind === 'guess' && message.correct), false);
+  assert.equal(otherSnapshot.messages.some(message => message.text === answer), false);
+  const firstSnapshot = room.snapshotFor(first.id);
+  assert.equal(firstSnapshot.you.solved, true);
+  assert.equal(firstSnapshot.you.correctRank, 1);
+  assert.equal(firstSnapshot.you.correctPoints, 100);
+  assert.ok(firstSnapshot.banter);
+  assert.throws(() => room.submitGuess(first.id, answer), /已经猜中/);
+  assert.throws(() => room.sendBanter(second.id, drawer.id, '我还没猜中'), /只有已经猜中/);
+  assert.throws(() => room.sendBanter(room.drawerId, first.id, '画手不能提前斗嘴'), /画手不能|只有已经猜中/);
+
+  // 已猜中者可以提前公开斗嘴；这条额度会带入正式斗嘴阶段
+  const early = room.sendBanter(first.id, second.id, '先走一步，你慢慢猜');
+  assert.equal(early.message.kind, 'banter');
+  assert.equal(early.message.targetId, second.id);
+  assert.equal(early.banter.counts[first.id], 1);
+  assert.equal(room.messages.some(message => message.text === '先走一步，你慢慢猜'), true);
+
+  // 45 秒后第二个人猜中：第 2 名 80% × 剩余时间 50% = 40 分
+  clock.value += 45000;
+  const secondGuess = room.submitGuess(second.id, answer);
+  assert.equal(secondGuess.correct, true);
+  assert.equal(secondGuess.rank, 2);
+  assert.equal(secondGuess.points, 40);
+  assert.equal(secondGuess.ended, true);
+  assert.equal(room.phase, 'reveal');
+  assert.equal(room.result.correctGuesses.length, 2);
+  assert.equal(room.result.correctGuesses[0].points, 100);
+  assert.equal(room.result.correctGuesses[1].points, 40);
+  assert.equal(room.players.get(first.id).score, 100);
+  assert.equal(room.players.get(second.id).score, 40);
+  assert.equal(room.players.get(drawer.id).score, 35);
+  assert.equal(room.result.points[first.id], 100);
+  assert.equal(room.result.points[second.id], 40);
+  assert.equal(room.result.points[drawer.id], 35);
+  assert.equal(room.messages.filter(message => message.kind === 'guess' && message.correct).length, 2);
+
+  await delay(25);
+  assert.equal(room.phase, 'banter');
+  assert.equal(room.snapshotFor(agent.id).banter.counts[first.id], 1);
+  room.destroy();
+});
+
 test('房间：斗嘴阶段公开消息、单一目标、3 条配额与完成/跳过/超时结束', async () => {
   const room = new Room('BAN01', {revealDelayMs: 10, banterTimeoutMs: 1000});
   const host = room.join({name: '甲', kind: 'human'}).player;
@@ -481,12 +556,15 @@ test('服务器：WebSocket 建房、双人游戏、绘图广播与猜词', asyn
   guesserClient.send({type: 'submit_guess', reqId: 7, text: drawerState.turn.word});
   const correctAck = await guesserClient.waitFor('ack', msg => msg.reqId === 7);
   assert.equal(correctAck.correct, true);
-  assert.ok(correctAck.points[guesserState.you.id] >= 50);
+  assert.equal(correctAck.rank, 1);
+  assert.ok(correctAck.points >= 50 && correctAck.points <= 100);
   const revealHost = await host.waitFor('state', state => state.room.phase === 'reveal');
   const revealGuest = await guest.waitFor('state', state => state.room.phase === 'reveal');
   assert.equal(revealHost.result.answer, drawerState.turn.word);
   assert.equal(revealGuest.result.answer, drawerState.turn.word);
-  assert.equal(revealHost.players.find(player => player.id === guesserState.you.id).score, correctAck.points[guesserState.you.id]);
+  assert.equal(revealHost.players.find(player => player.id === guesserState.you.id).score, correctAck.points);
+  assert.equal(revealHost.messages.some(message => message.kind === 'solved' && message.text === `${guesserState.you.name} 已猜到正确答案`), true);
+  assert.equal(revealHost.messages.some(message => message.kind === 'solved' && message.text.includes(drawerState.turn.word)), false);
 
   // 公布后进入斗嘴阶段；Agent 给人类发一条公开斗嘴消息，然后结束自己的斗嘴
   const banterHost = await host.waitFor('state', state => state.room.phase === 'banter');

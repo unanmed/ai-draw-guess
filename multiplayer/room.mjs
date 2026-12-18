@@ -86,7 +86,7 @@ export class Room {
     maxPlayers = 8,
     revealDelayMs = 4000,
     prepareTimeoutMs = 120000,
-    banterTimeoutMs = 45000,
+    banterTimeoutMs = 90000,
     banterMaxMessages = 3,
     now = () => Date.now(),
     onChange = null
@@ -137,6 +137,7 @@ export class Room {
     this.banterCounts = new Map();
     this.banterDone = new Set();
     this.banterTimer = null;
+    this.pendingCorrect = [];
   }
 
   clearTimers() {
@@ -316,6 +317,7 @@ export class Room {
     this.banterEndsAt = 0;
     this.banterCounts = new Map();
     this.banterDone = new Set();
+    this.pendingCorrect = [];
 
     for (const player of this.players.values()) {
       player.score = 0;
@@ -350,6 +352,7 @@ export class Room {
     this.banterEndsAt = 0;
     this.banterCounts = new Map();
     this.banterDone = new Set();
+    this.pendingCorrect = [];
 
     this.clearTimers();
     const drawer = this.getPlayer(this.drawerId);
@@ -416,22 +419,44 @@ export class Room {
     };
   }
 
-  endTurn(reason, {winner = null, guess = null, points = {}} = {}) {
+  endTurn(reason) {
     if ((this.phase !== 'drawing' && this.phase !== 'preparing') || !this.word) {
       throw fail('BAD_PHASE', '当前不在作画阶段。');
     }
     this.clearTimers();
     this.prepareEndsAt = 0;
 
+    const correctGuesses = this.pendingCorrect.map(entry => ({...entry}));
+    const scoreDelta = {};
+    for (const entry of correctGuesses) {
+      const guesser = this.players.get(entry.playerId);
+      const drawer = this.players.get(this.drawerId);
+      if (!guesser || !drawer) continue;
+      const drawerPoints = Math.round(entry.points * 0.25);
+      guesser.score += entry.points;
+      drawer.score += drawerPoints;
+      scoreDelta[entry.playerId] = (scoreDelta[entry.playerId] || 0) + entry.points;
+      scoreDelta[this.drawerId] = (scoreDelta[this.drawerId] || 0) + drawerPoints;
+      this.addMessage('guess', {
+        playerId: entry.playerId,
+        name: entry.name,
+        text: entry.text,
+        correct: true,
+        rank: entry.rank,
+        points: entry.points
+      });
+    }
+    const first = correctGuesses[0] || null;
     const message = this.addMessage('answer', {text: `答案是「${this.word.answer}」`});
     this.result = {
       answer: this.word.answer,
       category: this.word.category,
       reason,
-      winnerId: winner?.id || null,
-      winnerName: winner?.name || null,
-      guess: guess?.text || null,
-      points: {...points},
+      correctGuesses,
+      winnerId: first?.playerId || null,
+      winnerName: first?.name || null,
+      guess: first?.text || null,
+      points: scoreDelta,
       revealedAt: this.now()
     };
     this.phase = 'reveal';
@@ -459,9 +484,11 @@ export class Room {
     this.phase = 'banter';
     this.banterStartedAt = now;
     this.banterEndsAt = this.banterTimeoutMs > 0 ? now + this.banterTimeoutMs : 0;
-    this.banterCounts = new Map();
-    this.banterDone = new Set();
     this.addMessage('system', {text: `斗嘴模式开启：每位玩家最多 ${this.banterMaxMessages} 条公开消息`});
+    if (this.waitingBanterAgents().length === 0) {
+      this.endBanter('all_done');
+      return;
+    }
     if (this.banterTimeoutMs > 0) {
       this.banterTimer = setTimeout(() => {
         this.banterTimer = null;
@@ -515,7 +542,15 @@ export class Room {
 
   sendBanter(playerId, targetId, rawText) {
     const player = this.getPlayer(playerId);
-    if (this.phase !== 'banter') throw fail('BAD_PHASE', '当前不在斗嘴阶段。');
+    if (this.phase !== 'banter' && this.phase !== 'drawing') {
+      throw fail('BAD_PHASE', '当前不在斗嘴阶段。');
+    }
+    if (this.phase === 'drawing') {
+      if (playerId === this.drawerId) throw fail('CANNOT_BANTER', '画手不能提前斗嘴。');
+      if (!this.pendingCorrect.some(entry => entry.playerId === playerId)) {
+        throw fail('NOT_SOLVED', '只有已经猜中的玩家才可以在本轮结束前提前斗嘴。');
+      }
+    }
     if (this.banterDone.has(playerId)) throw fail('BANTER_DONE', '你已经结束了本轮斗嘴。');
     const target = this.players.get(targetId);
     if (!target) throw fail('BAD_TARGET', '斗嘴对象不存在。');
@@ -587,6 +622,9 @@ export class Room {
     const player = this.getPlayer(playerId);
     if (this.phase !== 'drawing') throw fail('BAD_PHASE', '当前不在猜题阶段。');
     if (playerId === this.drawerId) throw fail('DRAWER_CANNOT_GUESS', '画手不能猜自己的题。');
+    if (this.pendingCorrect.some(entry => entry.playerId === playerId)) {
+      throw fail('ALREADY_SOLVED', '你已经猜中了，等待本轮结束。');
+    }
     const text = String(rawText ?? '').trim();
     if (!text || Array.from(text).length > 80) {
       throw fail('BAD_GUESS', '答案需要 1–80 个字符。');
@@ -608,26 +646,45 @@ export class Room {
       return {correct: false, text, message};
     }
 
-    const drawer = this.getPlayer(this.drawerId);
+    // 猜中内容先保密，按猜中顺序等差递减，剩余时间比例作为绝对权重。
+    const guesserCount = Math.max(1, this.order.length - 1);
+    const step = guesserCount > 1 ? Math.min(0.2, 0.8 / (guesserCount - 1)) : 0;
+    const rank = this.pendingCorrect.length + 1;
+    const rankFactor = Math.max(0.2, 1 - (rank - 1) * step);
     const remaining = Math.max(0, this.turnEndsAt - now);
-    const guesserPoints = 50 + Math.round(50 * remaining / (this.settings.turnSeconds * 1000));
-    const drawerPoints = 25;
-    player.score += guesserPoints;
-    drawer.score += drawerPoints;
-    const points = {[player.id]: guesserPoints, [drawer.id]: drawerPoints};
-    this.addMessage('guess', {
+    const timeFactor = this.settings.turnSeconds > 0
+      ? remaining / (this.settings.turnSeconds * 1000)
+      : 0;
+    const points = Math.max(0, Math.round(100 * rankFactor * timeFactor));
+    this.pendingCorrect.push({
       playerId: player.id,
       name: player.name,
       text,
-      correct: true
+      rank,
+      points,
+      at: now,
+      match: judged.match
     });
-    const ended = this.endTurn('guessed', {winner: player, guess: {text}, points});
+    const announcement = this.addMessage('solved', {
+      playerId: player.id,
+      name: player.name,
+      text: `${player.name} 已猜到正确答案`
+    });
+    this.touch();
+
+    const allSolved = this.pendingCorrect.length >= guesserCount;
+    let ended = null;
+    if (allSolved) ended = this.endTurn('guessed');
     return {
       correct: true,
       match: judged.match,
       text,
+      rank,
       points,
-      result: ended.result
+      announcement,
+      message: `猜中了！你是第 ${rank} 个猜中的，预计 +${points} 分；答案在本轮结束后公开。`,
+      ended: allSolved,
+      ...(ended ? {result: ended.result} : {})
     };
   }
 
@@ -650,6 +707,9 @@ export class Room {
     const isDrawer = this.phase === 'drawing' && this.drawerId === playerId;
     const drawer = this.drawerId ? this.players.get(this.drawerId) : null;
     const len = this.word ? Array.from(this.word.answer).length : 0;
+    const pendingMe = this.phase === 'drawing'
+      ? this.pendingCorrect.find(entry => entry.playerId === playerId)
+      : null;
     const deadline = this.phase === 'drawing'
       ? this.turnEndsAt
       : this.phase === 'reveal'
@@ -676,7 +736,9 @@ export class Room {
         id: me.id,
         name: me.name,
         kind: me.kind,
-        isHost: me.id === this.hostId
+        isHost: me.id === this.hostId,
+        solved: Boolean(pendingMe),
+        ...(pendingMe ? {correctRank: pendingMe.rank, correctPoints: pendingMe.points} : {})
       },
       players: [...this.players.values()].map(player => ({
         id: player.id,
@@ -707,7 +769,7 @@ export class Room {
       result: (this.phase === 'reveal' || this.phase === 'banter' || this.phase === 'finished') && this.result
         ? {...this.result}
         : null,
-      banter: this.phase === 'banter' ? this.banterSummary() : null,
+      banter: (this.phase === 'banter' || pendingMe) ? this.banterSummary() : null,
       messages: this.messages.map(message => ({...message}))
     };
   }

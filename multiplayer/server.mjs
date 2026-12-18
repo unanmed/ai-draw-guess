@@ -61,7 +61,7 @@ export function createMultiplayerServer({
   revealDelayMs = Number(process.env.REVEAL_DELAY_MS ?? 4000),
   roomTtlMs = Number(process.env.ROOM_TTL_MS ?? 30 * 60 * 1000),
   prepareTimeoutMs = Number(process.env.PREPARE_TIMEOUT_MS ?? 120000),
-  banterTimeoutMs = Number(process.env.BANTER_TIMEOUT_MS ?? 45000),
+  banterTimeoutMs = Number(process.env.BANTER_TIMEOUT_MS ?? 90000),
   heartbeatMs = Number(process.env.HEARTBEAT_MS ?? 20000),
   staleMs = Number(process.env.STALE_MS ?? 65000),
   tlsCert = process.env.TLS_CERT || '',
@@ -257,6 +257,14 @@ export function createMultiplayerServer({
     }
   }
 
+  function broadcastSolvedGuess(room, message) {
+    const payload = {type: 'solved_guess', ...message};
+    for (const socket of connections.values()) {
+      if (socket.roomCode !== room.code || socket.readyState !== 1) continue;
+      send(socket, payload);
+    }
+  }
+
   function removeRoom(room, reason = '房间已关闭。') {
     if (!room || rooms.get(room.code) !== room) return;
     rooms.delete(room.code);
@@ -303,7 +311,7 @@ export function createMultiplayerServer({
         maxPlayers: Number.isFinite(maxPlayers) ? maxPlayers : 8,
         revealDelayMs: Number.isFinite(revealDelayMs) ? revealDelayMs : 4000,
         prepareTimeoutMs: Number.isFinite(prepareTimeoutMs) ? prepareTimeoutMs : 120000,
-        banterTimeoutMs: Number.isFinite(banterTimeoutMs) ? banterTimeoutMs : 45000,
+        banterTimeoutMs: Number.isFinite(banterTimeoutMs) ? banterTimeoutMs : 90000,
         onChange: changedRoom => broadcastState(changedRoom)
       });
       rooms.set(code, room);
@@ -393,6 +401,11 @@ export function createMultiplayerServer({
           broadcastGuess(room, result.message);
           send(ws, {type: 'ack', reqId, ok: true, correct: false, text: result.text});
         } else {
+          // 猜中答案本身保密；只公开播报“XXX 已猜到正确答案”，并给猜中者本人发私有状态。
+          if (result.announcement) broadcastSolvedGuess(room, result.announcement);
+          if (!result.ended) {
+            send(ws, {type: 'state', ...room.snapshotFor(playerId)});
+          }
           send(ws, {
             type: 'ack',
             reqId,
@@ -400,8 +413,11 @@ export function createMultiplayerServer({
             correct: true,
             match: result.match,
             text: result.text,
+            rank: result.rank,
             points: result.points,
-            result: result.result
+            message: result.message,
+            ended: result.ended,
+            ...(result.result ? {result: result.result} : {})
           });
         }
         return;

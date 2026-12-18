@@ -308,6 +308,9 @@ function handleMessage(msg) {
     case 'banter':
       handleBanterEvent(msg);
       return;
+    case 'solved_guess':
+      handleSolvedGuessEvent(msg);
+      return;
     case 'error':
       if (msg.code === 'ROOM_CLOSED') {
         failToJoin(msg.message || '房间已关闭。');
@@ -362,7 +365,9 @@ function applyState(rawState, {forceSync = false} = {}) {
     els.guessInput.value = '';
     els.guessHint.textContent = '';
   }
-  if (state.room.phase !== 'banter') els.banterInput.value = '';
+  if (state.room.phase !== 'banter' && !(state.room.phase === 'drawing' && state.you?.solved)) {
+    els.banterInput.value = '';
+  }
   render();
 }
 
@@ -399,6 +404,17 @@ function handleBanterEvent(msg) {
   if (banter) state.banter = banter;
   renderMessages();
   renderGuessUI();
+}
+
+function handleSolvedGuessEvent(msg) {
+  if (!state) return;
+  const {type, ...message} = msg;
+  if (!Array.isArray(state.messages)) state.messages = [];
+  if (!state.messages.some(item => item.id === message.id)) {
+    state.messages.push(message);
+    if (state.messages.length > 100) state.messages.shift();
+  }
+  renderMessages();
 }
 
 function canDraw() {
@@ -444,6 +460,8 @@ function renderBanner() {
     const isDrawer = turn.drawerId === state.you.id;
     if (isDrawer) {
       html = `<strong>轮到你作画</strong><span class="secret">${esc(turn.word)}</span><span class="meta">${esc(turn.category)} · ${turn.length} 字</span><span id="timerText" class="timer"></span>`;
+    } else if (state.you.solved) {
+      html = `<strong>你已猜中（第 ${state.you.correctRank ?? '?'} 名）</strong><span class="meta">预计 +${state.you.correctPoints ?? 0} 分 · 答案本轮结束后公开 · 可以提前阴阳怪气</span><span id="timerText" class="timer"></span>`;
     } else {
       const chars = Array.from({length: turn.length}, (_, index) => {
         return turn.hint && turn.hint.index === index ? esc(turn.hint.char) : '＿';
@@ -453,15 +471,18 @@ function renderBanner() {
   } else if (phase === 'banter') {
     const result = state.result;
     const maxMessages = state.banter?.maxMessages ?? 3;
-    const who = result?.winnerName ? ` · ${esc(result.winnerName)} 猜中` : '';
+    const correctCount = result?.correctGuesses?.length || 0;
+    const who = correctCount ? ` · ${correctCount} 人猜中` : '';
     html = `<strong>斗嘴模式</strong><span class="meta">答案：${esc(result?.answer)}${who} · 每位玩家最多 ${maxMessages} 条公开消息</span><span id="timerText" class="timer"></span>`;
   } else if (phase === 'reveal') {
     const result = state.result;
-    const winnerPoints = result?.winnerId != null ? result.points?.[result.winnerId] : null;
+    const correctGuesses = result?.correctGuesses || [];
     const drawerPoints = result?.points?.[state.turn?.drawerId];
     let extra = '';
-    if (result?.winnerName) {
-      extra = `答案：${esc(result.answer)} · ${esc(result.winnerName)} 猜中${winnerPoints != null ? ` +${winnerPoints} 分` : ''}${drawerPoints != null ? ` · 画手 +${drawerPoints} 分` : ''}`;
+    if (correctGuesses.length) {
+      const list = correctGuesses.map(entry => `${esc(entry.name)} 第${entry.rank}名 +${entry.points}分`).join(' · ');
+      const timeoutPrefix = result.reason === 'timeout' ? '时间到 · ' : '';
+      extra = `${timeoutPrefix}答案：${esc(result.answer)} · ${list}${drawerPoints ? ` · 画手 +${drawerPoints} 分` : ''}`;
     } else if (result?.reason === 'timeout') {
       extra = `答案：${esc(result.answer)} · 时间到，没有人猜中`;
     } else if (result?.reason === 'prepare_timeout') {
@@ -493,13 +514,18 @@ function renderMessages() {
   const messages = state.messages || [];
   els.messages.innerHTML = messages.map(message => {
     if (message.kind === 'system') return `<div class="msg system">${esc(message.text)}</div>`;
+    if (message.kind === 'solved') return `<div class="msg solved">${esc(message.text)}</div>`;
     if (message.kind === 'hint') return `<div class="msg hint">${esc(message.text)}</div>`;
     if (message.kind === 'answer') return `<div class="msg answer">${esc(message.text)}</div>`;
     if (message.kind === 'guess') {
-      return `<div class="msg guess${message.correct ? ' correct' : ''}"><span class="msg-name">${esc(message.name)}</span>：${esc(message.text)} ${message.correct ? '✅' : '❌'}</div>`;
+      const suffix = message.correct
+        ? `✅${message.rank ? ` 第${message.rank}名` : ''}${message.points != null ? ` +${message.points}分` : ''}`
+        : '❌';
+      return `<div class="msg guess${message.correct ? ' correct' : ''}"><span class="msg-name">${esc(message.name)}</span>：${esc(message.text)} ${suffix}</div>`;
     }
     if (message.kind === 'banter') {
-      return `<div class="msg banter"><span class="msg-name">${esc(message.fromName)}</span> → <span class="msg-name">${esc(message.targetName)}</span>：${esc(message.text)}</div>`;
+      const targetLabel = message.targetId === state.you.id ? '我' : message.targetName;
+      return `<div class="msg banter"><span class="msg-name">${esc(message.fromName)}</span> → <span class="msg-name">${esc(targetLabel)}</span>：${esc(message.text)}</div>`;
     }
     return `<div class="msg">${esc(message.text || '')}</div>`;
   }).join('');
@@ -639,13 +665,15 @@ function renderCanvasOverlay() {
 function renderGuessUI() {
   const phase = state.room.phase;
   const isDrawer = phase === 'drawing' && state.turn?.drawerId === state.you.id;
-  const canGuess = phase === 'drawing' && !isDrawer;
-  els.guessForm.hidden = phase === 'banter';
-  els.banterForm.hidden = phase !== 'banter';
+  const solved = phase === 'drawing' && Boolean(state.you.solved);
+  const showBanter = phase === 'banter' || solved;
+  const canGuess = phase === 'drawing' && !isDrawer && !solved;
+  els.guessForm.hidden = showBanter;
+  els.banterForm.hidden = !showBanter;
   els.guessInput.disabled = !canGuess;
   els.guessButton.disabled = !canGuess;
 
-  if (phase === 'banter') {
+  if (showBanter) {
     const youId = state.you.id;
     const previousTarget = els.banterTarget.value;
     const targets = state.players.filter(player => player.id !== youId);
@@ -665,9 +693,13 @@ function renderGuessUI() {
       ? '你已结束本轮斗嘴'
       : sent >= maxMessages
         ? `你已发满 ${maxMessages} 条`
-        : '阴阳怪气一下（公开）';
-    els.guessHint.textContent = `斗嘴模式：所有消息公开，你已发 ${sent}/${maxMessages} 条${done ? '（已结束）' : ''}。`;
-    els.guessInput.placeholder = '斗嘴模式进行中…';
+        : solved
+          ? '提前阴阳怪气一下（公开，不要直接说答案）'
+          : '阴阳怪气一下（公开）';
+    els.guessHint.textContent = solved
+      ? `你已猜中（第 ${state.you.correctRank ?? '?'} 名，预计 +${state.you.correctPoints ?? 0} 分），答案本轮结束后公开；可提前嘲讽，已发 ${sent}/${maxMessages} 条。`
+      : `斗嘴模式：所有消息公开，你已发 ${sent}/${maxMessages} 条${done ? '（已结束）' : ''}。`;
+    els.guessInput.placeholder = solved ? '你已猜中，等待本轮结束…' : '斗嘴模式进行中…';
     return;
   }
 
@@ -930,11 +962,20 @@ function bindEvents() {
 
   els.banterForm.addEventListener('submit', event => {
     event.preventDefault();
-    if (!state || state.room.phase !== 'banter') return;
+    if (!state) return;
+    const canBanter = state.room.phase === 'banter' ||
+      (state.room.phase === 'drawing' && Boolean(state.you?.solved));
+    if (!canBanter) return;
     const targetId = els.banterTarget.value;
     const text = els.banterInput.value.trim();
     if (!targetId || !text) return;
     if (send({type: 'send_banter', targetId, text})) els.banterInput.value = '';
+  });
+  els.banterInput.addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      event.preventDefault();
+      els.banterForm.requestSubmit();
+    }
   });
 
   els.guessForm.addEventListener('submit', event => {

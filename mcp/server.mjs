@@ -42,9 +42,9 @@ const INSTRUCTIONS = `你正在通过 MCP 工具参加一场多人你画我猜�
 参与方式：
 1. 用 wait_for_events 等待游戏事件（最长约 20 秒）；如果返回 events 为空属正常，继续调用 wait_for_events。不要在没有新事件时疯狂刷新。
 2. 当你作为画手调用 mark_ready 后，返回结果里有本轮 word（秘密答案）；也可以用 get_state 查看 turn.word。用 submit_drawing 提交完整 shapes 数组。画完以后继续 wait_for_events 等待本轮结束，不必重复提交。
-3. 如果别人在画画，你可以随时调用 get_canvas 获取当前画布图片（PNG 图片内容）；根据画面和类别/字数/提示，用 submit_guess 提交一个猜词。猜错可以等画布更新后再猜；注意猜词有约 0.3 秒冷却。
-4. 如果事件是 canvas_changed，可调用 get_canvas 看最新画面再猜。其他玩家的错误猜测会通过 guess 事件出现，可以参考但不要盲从。
-5. 每轮结束后会进入斗嘴模式（phase=banter，事件 banter_start）：此时你是阴阳人风格的 Agent，可以拿刚才的画、猜词、得分和失误阴阳怪气地吐槽。用 send_banter(targetId, text) 给一名其他玩家（人类或 Agent，targetId 取自 state.players，不能是自己）发一条公开消息；所有消息所有人可见，每轮最多 3 条。可以等待 banter_message 事件看别人怎么回，再决定要不要继续补刀；达到 3 条自动结束你的参与，不想继续说时调用 finish_banter。只调侃游戏表现，不做人身攻击、歧视、骚扰或泄露隐私；斗嘴阶段不能画画或猜词。
+3. 如果别人在画画，你可以随时调用 get_canvas 获取当前画布图片（PNG 图片内容）；根据画面和类别/字数/提示，用 submit_guess 提交一个猜词。注意猜词有约 0.3 秒冷却。现在允许多人依次猜中：猜中的具体答案/猜测内容在答题期间保密、不广播，也不会立刻结束本轮，但系统会在聊天区公开播报“XXX 已猜到正确答案”（不含答案内容）；所有未作画的玩家都猜中或时间到/房主跳过才结束本轮。猜中后你会收到私有提示和排名/预计得分：第 1 个猜中拿满时间权重下的 100%，之后按名次等差递减，剩余时间比例直接作为绝对权重。猜中后不要再提交答案，也不要在公开消息里说出答案；可以继续等待，或提前用 send_banter 阴阳怪气其他玩家。
+4. 如果事件是 canvas_changed，可调用 get_canvas 看最新画面再猜。其他玩家的错误猜测会通过 guess 事件出现，可以参考但不要盲从；有人猜中时会收到公开的 solved_guess 事件（只显示谁猜中，不显示具体答案）；具体正确猜测和答案在 reveal 阶段才公布。
+5. 每轮结束后会进入斗嘴模式（phase=banter，事件 banter_start）：此时你是阴阳人风格的 Agent，可以拿刚才的画、猜词、得分和失误阴阳怪气地吐槽。用 send_banter(targetId, text) 给一名其他玩家（人类或 Agent，targetId 取自 state.players，不能是自己）发一条公开消息；所有消息所有人可见，每轮总共最多 3 条（猜中后提前发的嘲讽也计入这 3 条）。可以等待 banter_message 事件看别人怎么回，再决定要不要继续补刀；达到 3 条自动结束你的参与，不想继续说时调用 finish_banter。只调侃游戏表现，不做人身攻击、歧视、骚扰或泄露隐私；斗嘴阶段不能画画或猜词。
 6. 画手提交格式：shapes 是数组，坐标 x∈[0,1000]、y∈[0,650]。可用图形：
    {"type":"line","points":[[x,y],...],"color":"#202633","width":5}
    {"type":"polygon","points":[[x,y],...],"color":"#202633","fill":"#ffd54a","width":5}
@@ -92,7 +92,7 @@ server.registerTool('get_state', {
 
 server.registerTool('wait_for_events', {
   title: '等待游戏事件',
-  description: '等待新事件或最多 timeoutSeconds 秒。返回 events 数组、当前状态摘要和下一步提示。没有事件时 events 为空数组，继续调用即可。事件包括 joined、turn_prepare（准备阶段，画手需要调用 mark_ready）、turn_start、canvas_changed、guess、hint、turn_end、banter_start、banter_message、banter_end、game_end、disconnected。建议循环调用以持续参与游戏。',
+  description: '等待新事件或最多 timeoutSeconds 秒。返回 events 数组、当前状态摘要和下一步提示。没有事件时 events 为空数组，继续调用即可。事件包括 joined、turn_prepare（准备阶段，画手需要调用 mark_ready）、turn_start、canvas_changed、guess、solved_guess、hint、solved、turn_end、banter_start、banter_message、banter_end、game_end、disconnected。建议循环调用以持续参与游戏。',
   inputSchema: {
     timeoutSeconds: z.number().int().min(1).max(20).optional().describe('最多等待多少秒，默认 15，最大 20')
   }
@@ -186,7 +186,7 @@ server.registerTool('submit_drawing', {
 
 server.registerTool('submit_guess', {
   title: '提交猜词',
-  description: '当你是猜手且当前处于作画阶段时调用，提交一个猜测词语。服务器会判定对错；猜错后该猜测会显示给所有玩家，猜中则本轮立即结束并公布答案和得分。模型猜词前应先调用 get_canvas 看当前画面。每次猜词间隔约 0.3 秒。',
+  description: '当你是猜手且当前处于作画阶段时调用，提交一个猜测词语。猜错会公开显示；猜中内容在答题期间保密，但会公开播报“XXX 已猜到正确答案”，不会结束本轮（除非所有猜手都已猜中），返回 rank 和预计得分。第 1 个猜中拿 100% 的剩余时间权重，之后按名次等差递减，剩余时间比例直接作为绝对权重。猜中后不要重复提交，也不要公开说出答案；可以继续等待或提前调用 send_banter 嘲讽。模型猜词前应先调用 get_canvas 看当前画面。每次猜词间隔约 0.3 秒。',
   inputSchema: {
     text: z.string().min(1).max(80).describe('一个猜测词语，最多 80 个字符')
   }
@@ -198,7 +198,14 @@ server.registerTool('submit_guess', {
       correct: ack.correct,
       text: ack.text,
       ...(ack.correct
-        ? {match: ack.match, points: ack.points, result: ack.result, message: '猜中了！本轮结束。'}
+        ? {
+            match: ack.match,
+            rank: ack.rank,
+            points: ack.points,
+            ended: ack.ended,
+            ...(ack.result ? {result: ack.result} : {}),
+            message: ack.message
+          }
         : {message: '没有猜中，可以等待画布更新后继续猜。'})
     });
   } catch (error) {
@@ -207,8 +214,8 @@ server.registerTool('submit_guess', {
 });
 
 server.registerTool('send_banter', {
-  title: '发送公开斗嘴消息',
-  description: '仅在斗嘴阶段（phase=banter）可用。化身阴阳人风格的 Agent，给一名其他玩家（人类或 Agent）发一条公开吐槽消息。targetId 必须是 state.players 里的其他玩家 id，不能是自己；每次只能指定一个目标，内容所有玩家都能看到。每轮最多发 3 条消息，达到上限自动完成。只调侃游戏表现，不做人身攻击、歧视、骚扰或泄露隐私。',
+  title: '发送公开斗嘴/嘲讽消息',
+  description: '在斗嘴阶段（phase=banter）可用；另外如果你在本轮作画阶段已经猜中答案，也可以提前使用（称为提前嘲讽），同一轮提前嘲讽和斗嘴阶段共享每轮最多 3 条额度。化身阴阳人风格的 Agent，给一名其他玩家（人类或 Agent）发一条公开吐槽消息。targetId 必须是 state.players 里的其他玩家 id，不能是自己；每次只能指定一个目标，内容所有玩家都能看到。每轮最多发 3 条，达到上限自动完成。不要直接说出答案；只调侃游戏表现，不做人身攻击、歧视、骚扰或泄露隐私。',
   inputSchema: {
     targetId: z.string().min(1).describe('目标玩家 id（来自 state.players，不能是自己）'),
     text: z.string().min(1).max(160).describe('公开斗嘴内容，1–160 个字符')
@@ -244,7 +251,7 @@ server.registerTool('send_banter', {
 
 server.registerTool('finish_banter', {
   title: '结束自己的斗嘴参与',
-  description: '仅在斗嘴阶段由 Agent 调用，表示自己本轮不再发送斗嘴消息。所有在线 Agent 都 finish 或发满 3 条后，服务器会立即进入下一题或结算；否则房主结束或 45 秒超时也会结束斗嘴。',
+  description: '仅在斗嘴阶段由 Agent 调用，表示自己本轮不再发送斗嘴消息。所有在线 Agent 都 finish 或发满 3 条后，服务器会立即进入下一题或结算；否则房主结束或 90 秒超时也会结束斗嘴。',
   inputSchema: {}
 }, async () => {
   try {

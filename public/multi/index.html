@@ -126,10 +126,15 @@
               <input id="guessInput" maxlength="80" placeholder="输入你的猜测…" autocomplete="off">
               <button type="submit" id="guessButton">猜</button>
             </form>
-            <form id="banterForm" class="guess-form banter-form" hidden>
-              <select id="banterTarget" aria-label="斗嘴对象"></select>
-              <input id="banterInput" maxlength="160" placeholder="阴阳怪气一下（公开）" autocomplete="off">
-              <button type="submit" id="banterButton">发</button>
+            <form id="banterForm" class="banter-form" hidden>
+              <label class="banter-target-row">
+                <span>斗嘴对象</span>
+                <select id="banterTarget" aria-label="斗嘴对象"></select>
+              </label>
+              <div class="banter-message-row">
+                <textarea id="banterInput" rows="2" maxlength="160" placeholder="阴阳怪气一下（公开，最多 160 字）" autocomplete="off"></textarea>
+                <button type="submit" id="banterButton">发送</button>
+              </div>
             </form>
             <p id="guessHint" class="muted small"></p>
           </section>

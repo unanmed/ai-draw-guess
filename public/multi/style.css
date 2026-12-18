@@ -134,7 +134,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 
 .layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 330px;
+  grid-template-columns: minmax(0, 1fr) 360px;
   gap: 18px;
   align-items: start;
 }
@@ -303,6 +303,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 }
 .msg.system { background: transparent; color: var(--muted); text-align: center; font-size: 0.8rem; padding: 2px 4px; }
 .msg.hint { background: #fff3cd; color: #7a5200; }
+.msg.solved { background: #dce8ff; color: #1e4fa8; font-weight: 750; }
 .msg.answer { background: #e3f5ea; color: #155b3a; font-weight: 700; }
 .msg.guess.correct { background: #dff3e6; color: #155b3a; }
 .msg.banter { background: #f3e8ff; color: #3f2763; border-left: 3px solid #a87bdb; }
@@ -312,11 +313,43 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .guess-form button { padding: 9px 16px; }
 .banter-form {
   display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 7px;
+  grid-template-columns: 1fr;
+  gap: 8px;
 }
-.banter-form select { grid-column: 1 / -1; padding: 8px 10px; }
-.banter-form input { min-width: 0; }
+.banter-target-row {
+  display: grid;
+  gap: 4px;
+  font-size: 0.82rem;
+  color: var(--muted);
+  font-weight: 650;
+}
+.banter-target-row select { width: 100%; }
+.banter-message-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+.banter-message-row textarea {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  min-height: 58px;
+  resize: vertical;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  line-height: 1.4;
+  outline: none;
+}
+.banter-message-row textarea:focus {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px rgba(45, 108, 223, 0.12);
+}
+.banter-message-row textarea:disabled { background: #f1ece2; color: var(--muted); }
+.banter-message-row button { padding: 8px 14px; align-self: stretch; }
 #guessHint { margin: 8px 0 0; }
 
 @media (max-width: 920px) {
